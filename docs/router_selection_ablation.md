@@ -69,16 +69,20 @@ python scripts/ablations/run_router_selection.py --experiment-id select01 --prof
 ## 输出和汇总
 
 ```text
-runs/ablations/router_selection/<experiment-id>/
-├── manifest.json
-├── 2clients/seed_42/
-│   ├── configs/
-│   ├── shared_preparation/
-│   ├── A_shuffled_router/
-│   ├── B_router/
-│   └── C_all_components/
-└── summary/
+runs/ablations/
+├── shuffled_router/<experiment-id>/2clients/seed_42/  # A 组结果
+├── router/<experiment-id>/2clients/seed_42/           # B 组结果
+├── all_components/<experiment-id>/2clients/seed_42/   # C 组结果
+└── router_selection/<experiment-id>/
+    ├── manifest.json
+    ├── 2clients/seed_42/
+    │   ├── configs/
+    │   └── shared_preparation/
+    └── summary/
 ```
+
+三组通过同一实验 ID 在 manifest 中关联。已存在的旧布局结果仍可用原 ID 汇总；
+新布局用新的实验 ID 启动。
 
 `shared_preparation/` 保存版本 0 的 LoRA A/B、每客户端每模块容量，以及现有 probe
 输出的 Router 权重、AdamW 状态和标签尺度。共享文件按 SHA-256 校验，每组从磁盘

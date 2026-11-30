@@ -10,7 +10,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from statistics import mean, stdev
 
-from afl_vlm.experiments.router_ablation import GROUPS
+from afl_vlm.experiments.router_ablation import GROUPS, MANIFEST_SCHEMA, group_output_directory
 from afl_vlm.experiments.router_ablation_preparation import read_json, write_json
 
 TASK_METRICS = {
@@ -128,7 +128,8 @@ def run_measures(directory: Path, run: dict, seed: int) -> tuple[dict, dict]:
 
 def summarize(experiment: Path) -> tuple[list[dict], list[dict]]:
     manifest = read_json(experiment / "manifest.json")
-    if manifest["schema"] != 1:
+    schema = manifest["schema"]
+    if schema not in (1, MANIFEST_SCHEMA):
         raise ValueError("Unsupported Router ablation manifest")
     runs, buckets = [], defaultdict(list)
     for scale, spec in sorted(manifest["scales"].items()):
@@ -150,7 +151,11 @@ def summarize(experiment: Path) -> tuple[list[dict], list[dict]]:
                     "diagnostics": {},
                 }
                 if status == "completed":
-                    expected = experiment / scale / f"seed_{seed}" / f"{group}_{mode}"
+                    expected = (
+                        experiment / scale / f"seed_{seed}" / f"{group}_{mode}"
+                        if schema == 1
+                        else group_output_directory(experiment, scale, seed, group)
+                    )
                     if Path(run["output"]).resolve() != expected.resolve():
                         raise ValueError(
                             "Recorded run path is outside the expected experiment layout"

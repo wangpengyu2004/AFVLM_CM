@@ -17,6 +17,12 @@ from afl_vlm.scheduling.train_plan import (
 )
 
 GROUPS = {"A": "shuffled_router", "B": "router", "C": "all_components"}
+MANIFEST_SCHEMA = 2
+
+
+def group_output_directory(experiment: Path, scale: str, seed: int, group: str) -> Path:
+    """Place group outputs beside the shared router_selection experiment tree."""
+    return experiment.parent.parent / GROUPS[group] / experiment.name / scale / f"seed_{seed}"
 
 
 def safe_name(value: str) -> str:
@@ -152,7 +158,8 @@ def build_configs(
     }
     recipe_id = identity({"scale": scale_spec, "seed": seed})
     base["run"]["seed"] = seed
-    run_root = experiment / f"{scale}clients" / f"seed_{seed}"
+    scale_name = f"{scale}clients"
+    run_root = experiment / scale_name / f"seed_{seed}"
     prep_dir = run_root / "shared_preparation"
     variants = {}
     for group, mode in GROUPS.items():
@@ -162,7 +169,9 @@ def build_configs(
         if resolved_public_config(overlay) != {"method": expected}:
             raise ValueError(f"Ablation group {group} may only configure its selection mode")
         config["method"]["params"].update(expected["params"])
-        config["output"]["directory"] = str(run_root / f"{group}_{mode}")
+        config["output"]["directory"] = str(
+            group_output_directory(experiment, scale_name, seed, group)
+        )
         config["router_selection_ablation"] = {
             "phase": "formal",
             "shared_directory": str(prep_dir),

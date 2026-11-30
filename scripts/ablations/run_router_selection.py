@@ -13,7 +13,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "code"))
 
-from afl_vlm.experiments.router_ablation import GROUPS, build_configs, safe_name  # noqa: E402
+from afl_vlm.experiments.router_ablation import (  # noqa: E402
+    GROUPS,
+    MANIFEST_SCHEMA,
+    build_configs,
+    safe_name,
+)
 from afl_vlm.experiments.router_ablation_preparation import (  # noqa: E402
     check_preparation,
     read_json,
@@ -85,17 +90,15 @@ def orchestrate(
             read_json(manifest_path)
             if manifest_path.exists()
             else {
-                "schema": 1,
+                "schema": MANIFEST_SCHEMA,
                 "profile": profile,
                 "code": scale_spec["code"],
                 "scales": {},
             }
         )
-        if (
-            manifest["schema"] != 1
-            or manifest["profile"] != profile
-            or manifest["code"] != scale_spec["code"]
-        ):
+        if manifest["schema"] != MANIFEST_SCHEMA:
+            raise ValueError("This experiment uses an older output layout. Choose a new ID.")
+        if manifest["profile"] != profile or manifest["code"] != scale_spec["code"]:
             raise ValueError("This experiment ID belongs to a different profile or source version")
         scale_record = manifest["scales"].setdefault(
             f"{scale}clients",

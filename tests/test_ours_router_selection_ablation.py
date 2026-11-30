@@ -308,7 +308,8 @@ class LauncherAndSummaryChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             path = fixture_config(root)
-            experiment = root / "runs" / "ablate"
+            ablations = root / "runs" / "ablations"
+            experiment = ablations / "router_selection" / "ablate"
             with patch(
                 "afl_vlm.experiments.router_ablation.code_version", return_value={"git_commit": "x"}
             ):
@@ -319,14 +320,15 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                 config = load_config(command[-1])
                 run = config["router_selection_ablation"]
                 output = Path(config["output"]["directory"])
-                output.mkdir()
+                output.mkdir(parents=True)
                 phase = run["phase"]
-                invoked.append(phase if phase == "prepare" else output.name)
+                mode = config["method"]["params"]["selection_ablation_mode"]
+                invoked.append(phase if phase == "prepare" else mode)
                 if phase == "prepare":
                     write_json(output / "preparation.json", {"fixture": True})
                 else:
                     self.assertEqual(run["preparation_id"], "shared")
-                    if output.name.startswith("A_"):
+                    if mode == "shuffled_router":
                         raise RuntimeError("mock group failure")
                     write_json(output / "metrics.json", {})
 
@@ -354,15 +356,30 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                         spec,
                         clients,
                     )
-            self.assertEqual(
-                invoked, ["prepare", "C_all_components", "A_shuffled_router", "B_router"]
-            )
+            self.assertEqual(invoked, ["prepare", "all_components", "shuffled_router", "router"])
             manifest = json.loads((experiment / "manifest.json").read_text(encoding="utf-8"))
             seed = manifest["scales"]["2clients"]["seeds"]["42"]
             self.assertEqual(seed["preparation"]["preparation_id"], "shared")
             self.assertEqual(
                 [seed["groups"][key]["status"] for key in GROUPS],
                 ["failed", "completed", "completed"],
+            )
+            for group, mode in GROUPS.items():
+                self.assertEqual(
+                    Path(seed["groups"][group]["output"]),
+                    ablations / mode / "ablate" / "2clients" / "seed_42",
+                )
+            with patch(
+                "afl_vlm.experiments.router_ablation_summary.run_measures", return_value=({}, {})
+            ) as measure:
+                runs, _ = summarize(experiment)
+            self.assertEqual([row["status"] for row in runs], ["failed", "completed", "completed"])
+            self.assertEqual(
+                [call.args[0] for call in measure.call_args_list],
+                [
+                    ablations / mode / "ablate" / "2clients" / "seed_42"
+                    for mode in ("router", "all_components")
+                ],
             )
 
     def test_config_dry_run_and_overwrite_guard(self):
@@ -376,7 +393,11 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                 "afl_vlm.experiments.router_ablation.code_version", return_value={"git_commit": "x"}
             ):
                 prep, variants, spec, clients = build_configs(repo, path, output, 2, 42)
-                self.assertEqual(len({cfg["output"]["directory"] for cfg in variants.values()}), 3)
+                for key, mode in GROUPS.items():
+                    self.assertEqual(
+                        Path(variants[key]["output"]["directory"]),
+                        repo / "runs" / "ablations" / mode / "test" / "2clients" / "seed_42",
+                    )
                 self.assertEqual(
                     {cfg["method"]["params"]["conflict_penalty"] for cfg in variants.values()},
                     {0.0},
