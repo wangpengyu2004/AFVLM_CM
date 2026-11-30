@@ -7,7 +7,8 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -26,15 +27,36 @@ from afl_vlm.experiments.router_ablation_preparation import (  # noqa: E402
 )
 
 
+@contextmanager
+def manifest_lock(experiment: Path) -> Iterator[None]:
+    path = experiment / ".manifest.lock"
+    deadline = time.monotonic() + 15
+    while True:
+        try:
+            handle = path.open("x", encoding="utf-8")
+        except FileExistsError as exc:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f"Timed out waiting for manifest lock: {path}") from exc
+            time.sleep(0.1)
+        else:
+            break
+    try:
+        with handle:
+            handle.write(f"{os.getpid()}\n")
+        yield
+    finally:
+        path.unlink()
+
+
 def launch(config: dict, config_path: Path, record: dict, sync: Callable[[], None]) -> None:
     output = Path(config["output"]["directory"])
-    if output.exists() or config_path.exists():
-        raise FileExistsError(f"Ablation target already exists: {output} / {config_path}")
-    write_json(config_path, config)
-    record.update(status="running", config=str(config_path), output=str(output))
     started = time.perf_counter()
-    sync()
     try:
+        if output.exists() or config_path.exists():
+            raise FileExistsError(f"Ablation target already exists: {output} / {config_path}")
+        write_json(config_path, config)
+        record.update(status="running", config=str(config_path), output=str(output))
+        sync()
         subprocess.run(
             [
                 sys.executable,
@@ -82,10 +104,41 @@ def orchestrate(
 ) -> None:
     experiment.mkdir(parents=True, exist_ok=True)
     manifest_path = experiment / "manifest.json"
-    lock = experiment / ".launch.lock"
-    with lock.open("x", encoding="utf-8") as handle:
-        handle.write(f"{os.getpid()}\n")
-    try:
+    legacy_lock = experiment / ".launch.lock"
+    if legacy_lock.exists():
+        raise RuntimeError(
+            f"An earlier launcher holds {legacy_lock}. Check that run or use a new ID."
+        )
+    scale_name, seed_name = f"{scale}clients", str(seed)
+    directory = Path(prep["output"]["directory"])
+    config_dir = directory.parent / "configs"
+    recipe_id = prep["router_selection_ablation"]["recipe_id"]
+
+    def seed_record(manifest: dict) -> dict:
+        return manifest["scales"][scale_name]["seeds"][seed_name]
+
+    def publish(record: dict, *, group: str | None = None) -> None:
+        with manifest_lock(experiment):
+            manifest = read_json(manifest_path)
+            seed_run = seed_record(manifest)
+            if group is None:
+                seed_run["preparation"] = record
+            else:
+                seed_run["groups"][group] = record
+            write_json(manifest_path, manifest)
+
+    def assert_groups_available(record: dict) -> None:
+        for group in groups:
+            if (
+                group in record["groups"]
+                or Path(variants[group]["output"]["directory"]).exists()
+                or (config_dir / f"{group}.json").exists()
+            ):
+                raise FileExistsError(
+                    f"Group {group} already has a run. Select another group or ID."
+                )
+
+    with manifest_lock(experiment):
         manifest = (
             read_json(manifest_path)
             if manifest_path.exists()
@@ -101,7 +154,7 @@ def orchestrate(
         if manifest["profile"] != profile or manifest["code"] != scale_spec["code"]:
             raise ValueError("This experiment ID belongs to a different profile or source version")
         scale_record = manifest["scales"].setdefault(
-            f"{scale}clients",
+            scale_name,
             {
                 "spec": scale_spec,
                 "seeds": {},
@@ -109,60 +162,58 @@ def orchestrate(
         )
         if scale_record["spec"] != scale_spec:
             raise ValueError("The configuration or inputs changed. Choose a new experiment ID.")
-        record = scale_record["seeds"].setdefault(str(seed), {"preparation": {}, "groups": {}})
-        directory = Path(prep["output"]["directory"])
-        config_dir = directory.parent / "configs"
-        recipe_id = prep["router_selection_ablation"]["recipe_id"]
-        for group in groups:
-            if (
-                group in record["groups"]
-                or Path(variants[group]["output"]["directory"]).exists()
-                or (config_dir / f"{group}.json").exists()
-            ):
-                raise FileExistsError(
-                    f"Group {group} already has a run. Select another group or ID."
-                )
-        config_dir.mkdir(parents=True, exist_ok=True)
-
-        def sync() -> None:
+        record = scale_record["seeds"].setdefault(seed_name, {"preparation": {}, "groups": {}})
+        assert_groups_available(record)
+        prepared = record["preparation"]
+        owns_preparation = not prepared
+        if owns_preparation:
+            config_dir.mkdir(parents=True, exist_ok=True)
+            prepared["status"] = "queued"
             write_json(manifest_path, manifest)
 
+    if owns_preparation:
+        launch(prep, config_dir / "prepare.json", prepared, lambda: publish(prepared))
+    if prepared["status"] in {"queued", "running"}:
+        raise RuntimeError("Shared preparation is still running. Retry after it completes.")
+    if prepared["status"] != "completed":
+        raise RuntimeError("Shared preparation is incomplete. Use a fresh experiment ID.")
+
+    metadata = check_preparation(directory, recipe_id, clients)
+    preparation_id = metadata["preparation_id"]
+    group_records = {
+        group: {
+            "mode": GROUPS[group], "preparation_id": preparation_id, "status": "queued",
+        }
+        for group in groups
+    }
+    with manifest_lock(experiment):
+        manifest = read_json(manifest_path)
+        record = seed_record(manifest)
+        assert_groups_available(record)
         prepared = record["preparation"]
-        if not prepared:
-            launch(prep, config_dir / "prepare.json", prepared, sync)
-        if prepared["status"] != "completed":
-            raise RuntimeError("Shared preparation is incomplete. Use a fresh experiment ID.")
-        try:
-            metadata = check_preparation(directory, recipe_id, clients)
-            preparation_id = metadata["preparation_id"]
-            if prepared.get("preparation_id", preparation_id) != preparation_id:
-                raise ValueError("The shared preparation ID has changed")
-        except Exception as exc:
-            prepared.update(status="failed", error=f"{type(exc).__name__}: {exc}")
-            sync()
-            raise
+        if prepared.get("preparation_id", preparation_id) != preparation_id:
+            raise ValueError("The shared preparation ID has changed")
         prepared["preparation_id"] = preparation_id
-        sync()
-        if prepare_only:
-            print(f"Shared preparation: {directory} ({preparation_id})")
-            return
-        failures = []
-        for group in groups:
-            config = variants[group]
-            config["router_selection_ablation"]["preparation_id"] = preparation_id
-            group_record = {"mode": GROUPS[group], "preparation_id": preparation_id}
-            record["groups"][group] = group_record
-            try:
-                launch(config, config_dir / f"{group}.json", group_record, sync)
-            except Exception as exc:
-                group_record.update(status="failed", error=f"{type(exc).__name__}: {exc}")
-                sync()
-                failures.append(group)
-                print(f"Group {group} failed: {exc}", file=sys.stderr)
-        if failures:
-            raise RuntimeError(f"Failed groups: {', '.join(failures)}")
-    finally:
-        lock.unlink()
+        record["groups"].update(group_records)
+        write_json(manifest_path, manifest)
+    if prepare_only:
+        print(f"Shared preparation: {directory} ({preparation_id})")
+        return
+
+    failures = []
+    for group, group_record in group_records.items():
+        config = variants[group]
+        config["router_selection_ablation"]["preparation_id"] = preparation_id
+        try:
+            launch(
+                config, config_dir / f"{group}.json", group_record,
+                lambda key=group, row=group_record: publish(row, group=key),
+            )
+        except Exception as exc:
+            failures.append(group)
+            print(f"Group {group} failed: {exc}", file=sys.stderr)
+    if failures:
+        raise RuntimeError(f"Failed groups: {', '.join(failures)}")
 
 
 def main() -> None:

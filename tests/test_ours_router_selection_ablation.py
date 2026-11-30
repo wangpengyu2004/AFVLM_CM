@@ -302,7 +302,7 @@ def fixture_config(repo: Path) -> Path:
 
 
 class LauncherAndSummaryChecks(unittest.TestCase):
-    def test_dispatch_reuses_preparation_and_records_failure_without_overwrite(self):
+    def test_overlapping_launchers_reuse_preparation_and_keep_all_group_records(self):
         entry = runpy.run_path(str(ROOT / "scripts" / "ablations" / "run_router_selection.py"))
         orchestrate = entry["orchestrate"]
         with tempfile.TemporaryDirectory() as tmp:
@@ -328,6 +328,18 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                     write_json(output / "preparation.json", {"fixture": True})
                 else:
                     self.assertEqual(run["preparation_id"], "shared")
+                    if mode == "all_components":
+                        self.assertFalse((experiment / ".manifest.lock").exists())
+                        with self.assertRaises(FileExistsError):
+                            orchestrate(
+                                experiment, "frozen", 2, 42, ["C"], False,
+                                prep, variants, spec, clients,
+                            )
+                        with self.assertRaisesRegex(RuntimeError, "Failed groups: A"):
+                            orchestrate(
+                                experiment, "frozen", 2, 42, ["A", "B"], False,
+                                prep, variants, spec, clients,
+                            )
                     if mode == "shuffled_router":
                         raise RuntimeError("mock group failure")
                     write_json(output / "metrics.json", {})
@@ -343,19 +355,9 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
             ):
                 orchestrate(experiment, "frozen", 2, 42, [], True, prep, variants, spec, clients)
-                with self.assertRaisesRegex(RuntimeError, "Failed groups: A"):
-                    orchestrate(
-                        experiment,
-                        "frozen",
-                        2,
-                        42,
-                        ["C", "A", "B"],
-                        False,
-                        prep,
-                        variants,
-                        spec,
-                        clients,
-                    )
+                orchestrate(
+                    experiment, "frozen", 2, 42, ["C"], False, prep, variants, spec, clients
+                )
             self.assertEqual(invoked, ["prepare", "all_components", "shuffled_router", "router"])
             manifest = json.loads((experiment / "manifest.json").read_text(encoding="utf-8"))
             seed = manifest["scales"]["2clients"]["seeds"]["42"]

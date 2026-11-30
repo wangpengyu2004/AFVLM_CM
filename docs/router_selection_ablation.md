@@ -63,8 +63,26 @@ python scripts/ablations/run_router_selection.py --experiment-id select01 --prof
 每个子进程任务独立载入共享准备。准备失败会停止调度，某组失败会保留其结果并
 记录失败状态，且继续调度其余未运行的组。已运行的组不能用同一个 ID 和种子重跑。
 如已有某组结果，使用 `--group` 或 `--groups` 补跑尚未启动的组。正式训练没有安全中途续跑，`--resume`
-明确报错，失败后重新运行使用新实验 ID。调度锁保护同一 ID；服务器强制终止后
-如留下锁文件，应先确认原调度与训练进程均已结束。
+明确报错，失败后重新运行使用新实验 ID。
+
+### 两台服务器分别跑 C 和 A/B
+
+两台机器应从同一绝对路径访问共享项目和 `runs/ablations/`，使用相同代码、
+profile、数据、模型和可见 GPU 数。先在任意一台运行一次 `--prepare-only`。
+共享准备完成后，分别启动下面两条命令：
+
+```bash
+# 服务器 1：只跑 C
+python scripts/ablations/run_router_selection.py --experiment-id select03 --profile router_full_huber_g075_e1_bs2_ga4_r10_s42 --scale 2 --seed 42 --groups C
+
+# 服务器 2：顺序跑 A、B，同时服务器 1 可以继续跑 C
+python scripts/ablations/run_router_selection.py --experiment-id select03 --profile router_full_huber_g075_e1_bs2_ga4_r10_s42 --scale 2 --seed 42 --groups A B
+```
+
+两边共用同一准备状态和 manifest。状态写入时短暂持有 `.manifest.lock`；
+训练时只依赖 manifest 中已登记的组，其他服务器可登记不同组。相同规模、
+种子和组只能登记一次。两台机器如果各有独立存储，需要先提供同路径的共享目录，
+否则同名实验会各自创建准备状态。
 
 ## 输出和汇总
 
