@@ -326,7 +326,7 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                     write_json(output / "preparation.json", {"fixture": True})
                 else:
                     self.assertEqual(run["preparation_id"], "shared")
-                    if output.name.startswith("B_"):
+                    if output.name.startswith("A_"):
                         raise RuntimeError("mock group failure")
                     write_json(output / "metrics.json", {})
 
@@ -341,13 +341,13 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                 redirect_stdout(io.StringIO()),
             ):
                 orchestrate(experiment, "frozen", 2, 42, [], True, prep, variants, spec, clients)
-                with self.assertRaisesRegex(RuntimeError, "Failed groups: B"):
+                with self.assertRaisesRegex(RuntimeError, "Failed groups: A"):
                     orchestrate(
                         experiment,
                         "frozen",
                         2,
                         42,
-                        list(GROUPS),
+                        ["C", "A", "B"],
                         False,
                         prep,
                         variants,
@@ -355,14 +355,14 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                         clients,
                     )
             self.assertEqual(
-                invoked, ["prepare", "A_shuffled_router", "B_router", "C_all_components"]
+                invoked, ["prepare", "C_all_components", "A_shuffled_router", "B_router"]
             )
             manifest = json.loads((experiment / "manifest.json").read_text(encoding="utf-8"))
             seed = manifest["scales"]["2clients"]["seeds"]["42"]
             self.assertEqual(seed["preparation"]["preparation_id"], "shared")
             self.assertEqual(
                 [seed["groups"][key]["status"] for key in GROUPS],
-                ["completed", "failed", "completed"],
+                ["failed", "completed", "completed"],
             )
 
     def test_config_dry_run_and_overwrite_guard(self):
@@ -381,30 +381,31 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                     {cfg["method"]["params"]["conflict_penalty"] for cfg in variants.values()},
                     {0.0},
                 )
-                with (
-                    patch.dict(entry.__globals__, {"ROOT": repo, "os": Mock()}),
-                    patch.object(
-                        sys,
-                        "argv",
-                        [
-                            str(script),
-                            "--experiment-id",
-                            "test",
-                            "--scale",
-                            "2",
-                            "--profile",
-                            "frozen",
-                            "--dry-run",
-                        ],
-                    ),
-                    patch("subprocess.run", side_effect=AssertionError("launched training")),
-                    redirect_stdout(io.StringIO()) as stdout,
+                argv = [
+                    str(script), "--experiment-id", "test", "--scale", "2", "--profile", "frozen",
+                ]
+                for options, expected in (
+                    ([], ["A", "B", "C"]),
+                    (["--groups", "C", "A"], ["C", "A"]),
+                    (["--group", "B"], ["B"]),
                 ):
-                    entry()
-                self.assertEqual(
-                    [row["mode"] for row in json.loads(stdout.getvalue())["groups"]],
-                    list(GROUPS.values()),
-                )
+                    with (
+                        patch.dict(entry.__globals__, {"ROOT": repo, "os": Mock()}),
+                        patch.object(sys, "argv", [*argv, "--dry-run", *options]),
+                        patch("subprocess.run", side_effect=AssertionError("launched training")),
+                        redirect_stdout(io.StringIO()) as stdout,
+                    ):
+                        entry()
+                    self.assertEqual(
+                        [row["group"] for row in json.loads(stdout.getvalue())["groups"]], expected,
+                    )
+                with (
+                    patch.object(sys, "argv", [*argv, "--groups", "C", "C"]),
+                    patch("sys.stderr", new_callable=io.StringIO) as stderr,
+                ):
+                    with self.assertRaises(SystemExit):
+                        entry()
+                self.assertIn("--groups cannot contain duplicate groups", stderr.getvalue())
                 self.assertFalse(output.exists())
             Path(variants["A"]["output"]["directory"]).mkdir(parents=True)
             with patch("subprocess.run", side_effect=AssertionError("launched training")):

@@ -1,4 +1,4 @@
-"""Launch A/B/C sequentially using a shared, immutable preparation."""
+"""Launch selected Router ablation groups using a shared, immutable preparation."""
 
 from __future__ import annotations
 
@@ -169,7 +169,11 @@ def main() -> None:
     parser.add_argument("--scale", type=int, choices=(2, 5, 10), required=True)
     parser.add_argument("--seed", type=int, default=42)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--group", choices=GROUPS, help="Default: A, B, C in sequence")
+    selection.add_argument("--group", choices=GROUPS, help="Run just one group")
+    selection.add_argument(
+        "--groups", choices=GROUPS, nargs="+",
+        help="Run these groups in the given order. Default: A, B, C",
+    )
     selection.add_argument("--prepare-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--resume", action="store_true", help="Unsupported for formal training")
@@ -178,6 +182,8 @@ def main() -> None:
         parser.error("--seed must be in [0, 2**32)")
     if args.resume:
         parser.error("Formal resume is unsupported. Use a new experiment ID for a failed group.")
+    if args.groups and len(args.groups) != len(set(args.groups)):
+        parser.error("--groups cannot contain duplicate groups")
     os.chdir(ROOT)
     experiment = ROOT / "runs" / "ablations" / "router_selection" / args.experiment_id
     base_path = (
@@ -191,7 +197,11 @@ def main() -> None:
     prep, variants, scale_spec, clients = build_configs(
         ROOT, base_path, experiment, args.scale, args.seed
     )
-    groups = [] if args.prepare_only else [args.group] if args.group else list(GROUPS)
+    groups = args.groups or list(GROUPS)
+    if args.group:
+        groups = [args.group]
+    if args.prepare_only:
+        groups = []
     if args.dry_run:
         import json
 

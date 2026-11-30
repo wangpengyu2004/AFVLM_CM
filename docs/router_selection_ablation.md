@@ -45,6 +45,13 @@ python scripts/ablations/run_router_selection.py --experiment-id select01 --prof
 python scripts/ablations/run_router_selection.py --experiment-id select01 --profile router_full_huber_g075_e1_bs2_ga4_r10_s42 --scale 2 --seed 42
 ```
 
+用 `--groups` 指定本次要跑的组和顺序。例如 `--groups C A` 先跑全分量组 C，
+再跑 A。`--groups C A B` 会按该顺序跑完三组。组名用空格分开，每组只写一次。
+
+```bash
+python scripts/ablations/run_router_selection.py --experiment-id select01 --profile router_full_huber_g075_e1_bs2_ga4_r10_s42 --scale 2 --seed 42 --groups C A
+```
+
 也可先独立准备，再任选未启动的一组。同一实验 ID、规模及种子复用原准备：
 
 ```bash
@@ -55,7 +62,7 @@ python scripts/ablations/run_router_selection.py --experiment-id select01 --prof
 训练采用原 `client_ddp` 入口，服务器可见 GPU 数要与 profile 冻结的设备数一致。
 每个子进程任务独立载入共享准备。准备失败会停止调度，某组失败会保留其结果并
 记录失败状态，且继续调度其余未运行的组。已运行的组不能用同一个 ID 和种子重跑。
-如已有某组结果，使用 `--group` 补跑其他组。正式训练没有安全中途续跑，`--resume`
+如已有某组结果，使用 `--group` 或 `--groups` 补跑尚未启动的组。正式训练没有安全中途续跑，`--resume`
 明确报错，失败后重新运行使用新实验 ID。调度锁保护同一 ID；服务器强制终止后
 如留下锁文件，应先确认原调度与训练进程均已结束。
 
