@@ -77,6 +77,7 @@ class OursRouter(OursHC):
         "router_supervision",
         "router_rank_lambda",
         "router_rank_min_gap",
+        "selection_ablation_mode",
     }
 
     def __init__(self, params: Mapping[str, Any] | None = None) -> None:
@@ -98,6 +99,20 @@ class OursRouter(OursHC):
         return self.params.get("rank_aggregation_mode", "legacy") == "conflict_router"
 
     def validate_runtime(self) -> None:
+        selection_mode = self.params.get("selection_ablation_mode")
+        if selection_mode is not None:
+            from afl_vlm.methods.ours_router.selection_ablation import MODES
+
+            if (
+                selection_mode not in MODES or not self.conflict_mode
+                or self.value("conflict_penalty", 0.3) != 0
+                or self.params.get("router_supervision") != "full_candidates"
+                or self.params.get("local_frozen_background") is not True
+                or self.params.get("staleness_mode") != "full_functional_absolute"
+            ):
+                raise ValueError(
+                    "Selection ablation requires full-candidate conflict_router with penalty zero"
+                )
         for key, default in (("router_rank_lambda", 0.0), ("router_rank_min_gap", 0.1)):
             if not math.isfinite(self.value(key, default)) or self.value(key, default) < 0:
                 raise ValueError(f"{key} must be finite and nonnegative")
@@ -323,7 +338,11 @@ class OursRouter(OursHC):
         if any(client == context.client_id for client, _ in self.downloads):
             raise ValueError("A private client cannot overlap two local jobs in the Plan")
         result = super().prepare_download(global_state, context)
-        if self.conflict_mode:
+        if self.params.get("selection_ablation_mode") is not None:
+            self.choices[(context.client_id, context.local_round)] = self.controller.select(
+                result, context
+            )
+        elif self.conflict_mode:
             if self.conflict_window is None:
                 raise RuntimeError("Configure the conflict server before downloading")
             self.conflict_window.to(next(iter(result.values())).device)

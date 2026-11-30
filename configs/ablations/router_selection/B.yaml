@@ -1,0 +1,4 @@
+inherits: common.yaml
+method:
+  params:
+    selection_ablation_mode: router

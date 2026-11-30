@@ -134,6 +134,11 @@ class LocalRouter:
 
         if context.client_id not in self.capacities:
             raise RuntimeError("Client capacity calibration must precede the virtual Plan")
+        mode = self.params.get("selection_ablation_mode")
+        if mode is not None:
+            from afl_vlm.methods.ours_router.selection_ablation import select
+
+            return select(self, state, context, mode)
         router = self.router(context.client_id, context.seed)
         chosen, sources, diagnostics = {}, {}, {}
         with torch.no_grad():
@@ -387,6 +392,12 @@ class LocalRouter:
                 "router_supervision": self.params.get("router_supervision", "selected"),
             },
         }
+        if self.params.get("selection_ablation_mode") is not None:
+            factors = (layer for module, adapter, _, _ in self.slots.values()
+                       for layer in (module.lora_A[adapter], module.lora_B[adapter]))
+            result["hc_local"]["trainable_lora_elements"] = sum(
+                factor.weight.numel() for factor in factors if factor.weight.requires_grad
+            )
         if self.output is not None and os.environ.get("AFVLM_PRIMARY_PROCESS", "1") == "1":
             import torch
 

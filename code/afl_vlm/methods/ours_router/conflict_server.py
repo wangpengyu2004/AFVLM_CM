@@ -98,6 +98,9 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         "summary_scope": "one_coefficient_for_the_entire_upload",
         "local": update.metadata["hc_local"], "communication": update.metadata["hc_communication"],
     }
+    ablation = method.choices[key].get("ablation_selection")
+    if ablation is not None:
+        diagnostic["ablation_selection"] = ablation
 
     def commit() -> None:
         # Candidate state/model copy is already successful at this point. A

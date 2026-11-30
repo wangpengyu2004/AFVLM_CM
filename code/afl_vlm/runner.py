@@ -322,6 +322,14 @@ def execute_serial(config: dict[str, Any]) -> dict[str, Any]:
     validate_config(config)
     method = create_method(config["method"]["name"], config["method"].get("params", {}))
     method.validate_runtime()
+    ablation = config.get("router_selection_ablation")
+    if ablation is not None and (
+        method.name != "ours_router" or not method.params.get("selection_ablation_mode")
+        or ablation["phase"] not in {"prepare", "formal"}
+        or config.get("runtime", {}).get("backend") != "client_ddp"
+        or config["output"].get("overwrite")
+    ):
+        raise ValueError("Invalid isolated Router selection ablation configuration")
     import numpy as np
     import torch
 
@@ -333,6 +341,8 @@ def execute_serial(config: dict[str, Any]) -> dict[str, Any]:
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ["LOCAL_RANK"])
         world_size = int(os.environ["WORLD_SIZE"])
+        if ablation and world_size != config["training"]["reference_world_size"]:
+            raise ValueError("Visible GPU count differs from the frozen ablation profile")
         torch.cuda.set_device(local_rank)
         ddp_timeout = float(config.get("runtime", {}).get("ddp_timeout_seconds", 7200))
         torch.distributed.init_process_group(
@@ -495,20 +505,36 @@ def execute_serial(config: dict[str, Any]) -> dict[str, Any]:
             )
     method.configure_schedule(plan)
     if method.capabilities.requires_client_calibration:
-        calibration = method.calibrate_clients(
-            model, clients, server.state,
-            TrainConfig(
-                local_epochs=int(training["local_epochs"]),
-                batch_size=int(training["batch_size"]),
-                gradient_accumulation=int(training["gradient_accumulation"]),
-                learning_rate=float(training["learning_rate"]),
-                max_text_length=int(training["max_text_length"]), seed=int(seed),
-                distributed_rank=rank, distributed_world_size=world_size,
-                batch_size_scope=str(training.get("batch_size_scope", "per_device")),
-                reference_world_size=int(training.get("reference_world_size", 8)),
-                optimizer=str(training.get("optimizer", "adamw")),
-            ), output,
+        calibration_config = TrainConfig(
+            local_epochs=int(training["local_epochs"]),
+            batch_size=int(training["batch_size"]),
+            gradient_accumulation=int(training["gradient_accumulation"]),
+            learning_rate=float(training["learning_rate"]),
+            max_text_length=int(training["max_text_length"]), seed=int(seed),
+            distributed_rank=rank, distributed_world_size=world_size,
+            batch_size_scope=str(training.get("batch_size_scope", "per_device")),
+            reference_world_size=int(training.get("reference_world_size", 8)),
+            optimizer=str(training.get("optimizer", "adamw")),
         )
+        if ablation and ablation["phase"] == "formal":
+            from afl_vlm.experiments.router_ablation_preparation import load_preparation
+
+            calibration = load_preparation(
+                method.controller, server.state, clients, calibration_config, output, ablation
+            )
+        else:
+            calibration = method.calibrate_clients(
+                model, clients, server.state, calibration_config, output
+            )
+        if ablation and ablation["phase"] == "prepare":
+            from afl_vlm.experiments.router_ablation_preparation import save_preparation
+
+            _write_json(output / "client_calibration.json", calibration)
+            if primary:
+                save_preparation(method.controller, output, ablation["recipe_id"], world_size)
+            torch.distributed.barrier()
+            torch.distributed.destroy_process_group()
+            return {"output": str(output), "phase": "prepare"}
         server.initialize_from_calibration()
         _write_json(output / "client_calibration.json", calibration)
     if method.capabilities.requires_initial_gradient:
@@ -923,6 +949,13 @@ def execute_serial(config: dict[str, Any]) -> dict[str, Any]:
             )
             for group in group_sizes
         }
+    if ablation:
+        peaks = torch.tensor(
+            [torch.cuda.max_memory_allocated(), torch.cuda.max_memory_reserved()],
+            device=torch.device("cuda", local_rank), dtype=torch.int64,
+        )
+        torch.distributed.all_reduce(peaks, op=torch.distributed.ReduceOp.MAX)
+        stats["cuda_peak_allocated_bytes"], stats["cuda_peak_reserved_bytes"] = peaks.tolist()
     _write_json(output / "system_stats.json", stats)
     if primary and bool(config["output"].get("save_checkpoint", True)):
         checkpoint_dir = output / "checkpoints"
