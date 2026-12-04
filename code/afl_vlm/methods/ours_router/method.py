@@ -72,6 +72,8 @@ class OursRouter(OursHC):
         "conflict_max_age",
         "conflict_penalty",
         "conflict_min_norm",
+        "server_calibration_enabled",
+        "server_calibration_lambda",
         "local_frozen_background",
         "staleness_mode",
         "router_supervision",
@@ -86,6 +88,7 @@ class OursRouter(OursHC):
         self.finished, self.accepted_count = {}, 0
         self.selection_registry = None
         self.conflict_window = None
+        self.calibration_history = {}
         self.capabilities = replace(
             type(self).capabilities, requires_job_resolution=self.scoped_mode
         )
@@ -98,8 +101,19 @@ class OursRouter(OursHC):
     def conflict_mode(self) -> bool:
         return self.params.get("rank_aggregation_mode", "legacy") == "conflict_router"
 
+    @property
+    def calibration_enabled(self) -> bool:
+        return self.params.get("server_calibration_enabled", False)
+
     def validate_runtime(self) -> None:
         selection_mode = self.params.get("selection_ablation_mode")
+        if type(self.calibration_enabled) is not bool:
+            raise ValueError("server_calibration_enabled must be boolean")
+        if self.calibration_enabled and (not self.conflict_mode or selection_mode is not None):
+            raise ValueError("Server calibration requires the formal conflict_router method")
+        regularization = self.value("server_calibration_lambda", 1.0)
+        if not math.isfinite(regularization) or regularization <= 0:
+            raise ValueError("server_calibration_lambda must be finite and positive")
         if selection_mode is not None:
             from afl_vlm.methods.ours_router.selection_ablation import MODES
 
@@ -571,6 +585,10 @@ class OursRouter(OursHC):
         if self.conflict_mode:
             state["router_protocol"]["schema_version"] = 4
             state["router_protocol"]["conflict_window"] = self.conflict_window.state_dict()
+        if self.calibration_enabled:
+            state["router_protocol"]["calibration_history"] = copy.deepcopy(
+                self.calibration_history
+            )
         # Router parameters/optimizers live in client_private, never global checkpoints.
         return state
 
@@ -587,6 +605,8 @@ class OursRouter(OursHC):
             protocol.get("schema_version") != 4 or "conflict_window" not in protocol
         ):
             raise ValueError("Conflict state is missing its exact functional window")
+        if self.calibration_enabled and "calibration_history" not in protocol:
+            raise ValueError("Checkpoint predates complete calibration history; start a new run")
         if (self.scoped_mode and not source_scoped) or (
             source_scoped
             and (protocol.get("schema_version") != 3 or "selection_registry" not in protocol)
@@ -597,7 +617,8 @@ class OursRouter(OursHC):
             )
         super().load_state_dict(state)
         for name, value in protocol.items():
-            if name in {"schema_version", "selection_registry", "conflict_window"}:
+            if name in {"schema_version", "selection_registry", "conflict_window",
+                        "calibration_history"}:
                 continue
             setattr(self, name, copy.deepcopy(value))
         self.capabilities = replace(
@@ -615,6 +636,22 @@ class OursRouter(OursHC):
             self.conflict_window.load_state_dict(protocol["conflict_window"])
             if self.conflict_window.clock != self.accepted_count:
                 raise ValueError("Conflict window and accepted update clocks differ")
+            if self.calibration_enabled:
+                from afl_vlm.models.base import nested_to_device
+
+                history = protocol["calibration_history"]
+                versions = list(history)
+                oldest = min((version for version, _ in self.downloads.values()), default=None)
+                if (self.choices.keys() != self.downloads.keys()
+                        or (versions and (oldest is None
+                                         or versions != list(range(oldest + 1, versions[-1] + 1))))
+                        or any(set(row["modules"]) != set(self.modules)
+                               or row["task"] not in self.client_tasks.values()
+                               or any("full_norm" not in record
+                                      for record in row["modules"].values())
+                               for row in history.values())):
+                    raise ValueError("Invalid restored version history for server calibration")
+                self.calibration_history = copy.deepcopy(nested_to_device(history, "cpu"))
         if source_scoped:
             ranks = {name: row["rank"] for name, row in self.modules.items()}
             self.selection_registry = RecentSelectionRegistry(

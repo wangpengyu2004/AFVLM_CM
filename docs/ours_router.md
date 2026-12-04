@@ -61,6 +61,41 @@ YAML 的 client_parallel + executor_policy: capability 是统一入口，不表�
 使用每卡一个客户端。私有 Router 需要协调执行器，不能强制改成 worker pool。
 普通生成器、run_one、数据、评估协议及正式 Plan 的起始/到达顺序均保持原设计。
 
+## 可选服务器校正
+
+`ours_router` 方法模板启用了 `server_calibration_enabled`。缺少该字段的旧冻结配置继续使用
+原聚合。启用时，服务器先按原来的 `alpha` 将上传的
+LoRA 因子增量写入当前模型，得到普通候选。每个有上传分量的模块分别进行以下操作：
+
+1. 用同一份上传和同一 `alpha` 在下载快照上计算参考方向。候选和参考都使用完整的
+   功能变化 `scaling * (B_after @ A_after - B_before @ A_before)`。
+2. 读取下载版本（不含）至到达时的服务器版本（含）之间的全部其他任务写回。每次写回
+   在整个模块上归一化，内积包含不同 LoRA 分量之间的交叉项。有有效记录的任务等权，
+   任务内记录均分权重。Router 的近期窗口只用于分量选择，不限制服务器校正的记录数。
+3. 任一有效历史方向出现负投影时，用所有有效方向联合求解加权平方负投影和 B 因子
+   的 L2 正则。校正可作用于候选 B 的所有列，并保持普通写回沿参考方向的投影。参考方向
+   过小、求解数值异常或存储精度下未能保留该投影并改善冲突时，使用普通候选。
+4. 成功提交后，历史记录实际变化，包括服务器校正涉及的额外列。上传索引和通信量
+   仍按客户端实际提交的分量统计。随后 Router 会使用更新后的真实历史。
+
+`server_calibration_lambda` 是 B 校正的正则强度，默认 `1.0` 是实现起点。
+服务器在 CPU 保留最早在途下载版本之后的完整写回。最早下载版本推进后，服务器释放该版本
+及更早的校正记录。计算时逐模块逐条读取低秩因子，只有存在冲突时才构造 B
+空间求解张量。启用后，在 `events.jsonl` 的
+`result_metadata[].router_diagnostics.server_calibration` 记录版本区间、有效记录数、触发与
+实际校正的模块数、冲突量、参考投影误差、额外修改的列、耗时和缓存字节数。
+早期使用 Router 窗口做校正的 checkpoint 缺少完整版本历史，需要从新运行开始。
+
+通过 `configs/methods/ours_router.yaml` 生成新的配置快照即可使用服务器校正。
+数据、训练预算和虚拟系统参数相同时，可以沿用旧 Plan，例如：
+
+```bash
+python tools/generate_system_profiles.py --profile router_b_calibration --reuse_plans_from YOUR_OLD_PROFILE
+bash scripts/run_one.sh ours_router 2 router_b_calibration
+```
+
+旧冻结 profile 仍按各自配置运行。A/B/C 分量选择消融派生配置关闭服务器校正，继续比较分量选择。
+
 ## 1．一次完整预估与共同初始化
 
 每个客户端从同一初始 LoRA 独立训练完整候选 rank，默认一个本地 epoch，仅用训练集。

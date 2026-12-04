@@ -390,6 +390,9 @@ class LauncherAndSummaryChecks(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             repo = Path(tmp)
             path = fixture_config(repo)
+            formal = json.loads(path.read_text(encoding="utf-8"))
+            formal["method"]["params"]["server_calibration_enabled"] = True
+            write_json(path, formal)
             output = repo / "runs" / "ablations" / "router_selection" / "test"
             with patch(
                 "afl_vlm.experiments.router_ablation.code_version", return_value={"git_commit": "x"}
@@ -404,6 +407,9 @@ class LauncherAndSummaryChecks(unittest.TestCase):
                     {cfg["method"]["params"]["conflict_penalty"] for cfg in variants.values()},
                     {0.0},
                 )
+                self.assertTrue(load_config(path)["method"]["params"]["server_calibration_enabled"])
+                for config in [prep, *variants.values()]:
+                    self.assertFalse(config["method"]["params"]["server_calibration_enabled"])
                 argv = [
                     str(script), "--experiment-id", "test", "--scale", "2", "--profile", "frozen",
                 ]

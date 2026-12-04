@@ -36,7 +36,8 @@ class TaskConflictWindow:
         )
 
     def append(self, before: Mapping, after: Mapping, selected: Mapping,
-               task: str, update_id: str, accepted_at: int) -> TaskConflictWindow:
+               task: str, update_id: str, accepted_at: int, *,
+               cache_full_norms: bool = False) -> TaskConflictWindow:
         """Build a copy-on-write candidate; publish it only AFTER server commit.
 
         E = kappa*(b+ a+ - b- a-)
@@ -119,6 +120,17 @@ class TaskConflictWindow:
                     "left": left.detach().cpu(),
                     "right": right.detach().cpu(),
                 }
+                if cache_full_norms:
+                    from afl_vlm.methods.ours_router.server_calibration import (
+                        functional_inner,
+                        record_factors,
+                    )
+
+                    factors = record_factors(left.double(), right.double())
+                    norm = float(functional_inner(factors, factors).clamp_min(0).sqrt())
+                    if not math.isfinite(norm):
+                        raise ValueError("Non-finite full-module functional norm")
+                    record["modules"][name]["full_norm"] = norm
         new.rows.append(record)
         return new
 
@@ -233,6 +245,9 @@ class TaskConflictWindow:
                         or not bool(torch.isfinite(value["left"]).all())
                         or not bool(torch.isfinite(value["right"]).all())):
                     raise ValueError("Invalid restored functional factor record")
+                norm = value.get("full_norm", 0.)
+                if not isinstance(norm, (float, int)) or not math.isfinite(norm) or norm < 0:
+                    raise ValueError("Invalid restored full-module functional norm")
         if set(candidate.grams) != (set(self.modules) if rows else set()):
             raise ValueError("Invalid conflict Gram module set")
         for name, gram in candidate.grams.items():

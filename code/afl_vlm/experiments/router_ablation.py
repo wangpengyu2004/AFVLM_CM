@@ -142,6 +142,8 @@ def build_configs(
         raise ValueError("The ablation requires a frozen multimodal projector")
     if "selection_ablation_mode" in base["method"]["params"] or "router_selection_ablation" in base:
         raise ValueError("Start from a formal profile, without ablation settings")
+    if base["method"]["params"].get("server_calibration_enabled") is True:
+        base["method"]["params"]["server_calibration_enabled"] = False
     base["runtime"].update(backend="client_ddp", executor_policy="fixed")
     base["output"].pop("directory", None)
     base["output"]["overwrite"] = False

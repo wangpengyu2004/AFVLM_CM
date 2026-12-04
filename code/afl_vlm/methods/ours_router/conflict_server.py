@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import math
+from time import perf_counter
 from typing import Any
 
 from afl_vlm.federation.types import ServerMutation
@@ -67,9 +68,42 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
                  else clone_state(context.global_state))
     if not payload.finite_state(candidate):
         raise ValueError("Non-finite conflict-router fusion")
-    pending = (window.append(context.global_state, candidate, update.metadata["hc_selection"],
-                             update.task, update.update_id, method.accepted_count + 1)
+    applied_indices = update.metadata["hc_selection"]
+    calibration = None
+    next_history = None
+    need_record = False
+    if accepted and method.calibration_enabled:
+        from afl_vlm.methods.ours_router.server_calibration import calibrate_candidate
+
+        start = perf_counter()
+        applied_indices, calibration = calibrate_candidate(
+            base, context.global_state, candidate, update, alpha,
+            history=method.calibration_history, modules=modules,
+            download_version=version, arrival_version=context.version,
+            regularization=method.value("server_calibration_lambda", 1.0),
+            min_norm=window.min_norm,
+        )
+        calibration["candidate_calibration_seconds"] = perf_counter() - start
+    if method.calibration_enabled:
+        # Only jobs already in flight can need older writes. Future downloads
+        # start from the current or newly committed version.
+        resulting_version = context.version + int(accepted)
+        oldest_download = min(
+            (job_version for job, (job_version, _) in method.downloads.items() if job != key),
+            default=resulting_version,
+        )
+        next_history = {v: row for v, row in method.calibration_history.items()
+                        if v > oldest_download}
+        need_record = accepted and resulting_version > oldest_download
+    append_start = perf_counter() if calibration is not None else None
+    pending = (window.append(context.global_state, candidate, applied_indices,
+                             update.task, update.update_id, method.accepted_count + 1,
+                             cache_full_norms=need_record)
                if accepted else window)
+    if need_record:
+        next_history[resulting_version] = pending.rows[-1]
+    if calibration is not None:
+        calibration["history_append_seconds"] = perf_counter() - append_start
     selection = copy.deepcopy(method.choices[key].get("conflict_selection", {}))
     diagnostic = {
         "method": method.name, "aggregation_mode": "conflict_router",
@@ -98,6 +132,14 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         "summary_scope": "one_coefficient_for_the_entire_upload",
         "local": update.metadata["hc_local"], "communication": update.metadata["hc_communication"],
     }
+    if calibration is not None:
+        calibration["history_factor_bytes"] = sum(
+            record[side].numel() * record[side].element_size()
+            for row in next_history.values() for record in row["modules"].values()
+            for side in ("left", "right")
+        )
+        calibration["retained_version_records"] = len(next_history)
+        diagnostic["server_calibration"] = calibration
     ablation = method.choices[key].get("ablation_selection")
     if ablation is not None:
         diagnostic["ablation_selection"] = ablation
@@ -107,6 +149,8 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         # rejected upload resolves transport only; it supplies no new evidence.
         method.modules = modules
         method.conflict_window = pending
+        if next_history is not None:
+            method.calibration_history = next_history
         method.seen.add(update.update_id)
         method.downloads.pop(key)
         method.choices.pop(key)
