@@ -1,9 +1,10 @@
-"""Preserve the incoming projection while reducing conflicts with intervening writes."""
+"""Server factor calibration with protection for the incoming update and other tasks."""
 
 from __future__ import annotations
 
 import math
 from collections import Counter
+from collections.abc import Callable, Iterable
 
 import torch
 
@@ -136,8 +137,91 @@ def _task_weights(histories: list[tuple[str, dict]], total: float) -> tuple[list
     return [total / (len(counts) * counts[task]) for task, _ in histories], dict(counts)
 
 
+def _client_directions(reference: tuple[torch.Tensor, torch.Tensor], min_norm: float
+                       ) -> tuple[list[tuple[torch.Tensor, torch.Tensor]], list[float]]:
+    left, right = reference
+    # write_factors stores all first terms before all second terms.
+    left = torch.stack(left.chunk(2, dim=1), dim=2).transpose(0, 1)
+    right = torch.stack(right.chunk(2, dim=1), dim=2).transpose(0, 1)
+    norms = ((left.mT @ left) * (right.mT @ right)).sum((1, 2)).clamp_min(0).sqrt()
+    valid = [(i, norm) for i, norm in enumerate(norms.tolist()) if norm > min_norm]
+    total = math.fsum(norm for _, norm in valid)
+    return ([(left[i] / norm, right[i]) for i, norm in valid],
+            [norm / total for _, norm in valid])
+
+
+def _solve_factor_step(
+    factor: torch.Tensor, fixed: torch.Tensor, reference: tuple[torch.Tensor, torch.Tensor],
+    rows: Iterable[tuple[torch.Tensor, torch.Tensor]], h: torch.Tensor, weights: torch.Tensor,
+    regularization: float, projection: float, tolerance: float,
+) -> tuple[torch.Tensor, torch.Tensor, float]:
+    """One block solve; for A, use the transposed effective-weight space."""
+    if not bool((h < 0).any()):
+        return factor, h, projection
+
+    left, right = reference
+    k_ref = (left @ (fixed @ right).T).flatten()
+    ref_norm = float(k_ref.norm())
+    ref_unit = k_ref / ref_norm if ref_norm > 0 else None
+    directions = h.new_empty((len(h), factor.numel()))
+    removed_projection = torch.zeros_like(h)
+    for i, (left, right) in enumerate(rows):
+        k = (left @ (fixed @ right).T).flatten()
+        if ref_unit is not None:
+            removed_projection[i] = k @ ref_unit
+            k -= removed_projection[i] * ref_unit
+        directions[i].copy_(k)
+    hessian = directions @ directions.T / regularization + torch.diag(1 / weights)
+    multipliers = _nonnegative_qp(hessian, h)
+    if multipliers is None:
+        return factor, h, projection
+
+    original = factor.double()
+    correction = (multipliers.to(h.device) @ directions).reshape(factor.shape) / regularization
+    proposed = (original + correction).to(dtype=factor.dtype)
+    if not bool(torch.isfinite(proposed).all()):
+        return factor, h, projection
+    actual = (proposed.double() - original).flatten()
+    proposed_projection = projection + float(actual @ k_ref)
+    if not math.isfinite(proposed_projection) or abs(proposed_projection) > tolerance:
+        return factor, h, projection
+
+    after = h + directions @ actual
+    if ref_unit is not None:
+        after += removed_projection * (actual @ ref_unit)
+    before_objective = float(weights @ h.clamp_max(0).square())
+    # One half is common to all terms. In the A step the accepted B penalty
+    # is constant, so it cancels in the comparison against the B candidate.
+    after_objective = float(weights @ after.clamp_max(0).square()
+                            + regularization * actual.square().sum())
+    if (not math.isfinite(after_objective)
+            or after_objective >= before_objective * (1.0 - 1e-12)):
+        return factor, h, projection
+    return proposed, after, proposed_projection
+
+
+def _solve_b_then_a(
+    a: torch.Tensor, b: torch.Tensor, scaling: float,
+    reference: tuple[torch.Tensor, torch.Tensor],
+    rows: Callable[[], Iterable[tuple[torch.Tensor, torch.Tensor]]],
+    h: torch.Tensor, weights: torch.Tensor, regularization: float, tolerance: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, float]:
+    b1, h, projection = _solve_factor_step(
+        b, a.double() * scaling, reference, rows(), h, weights, regularization, 0., tolerance,
+    )
+    # Transpose C_A = kappa B1 Z_A to reuse the same factor mapping. B1 is
+    # already rounded and accepted, so the product includes the cross term.
+    a_transposed = a.T
+    a2, h, projection = _solve_factor_step(
+        a_transposed, b1.T.double() * scaling, reference[::-1],
+        ((right, left) for left, right in rows()), h, weights, regularization,
+        projection, tolerance,
+    )
+    return a if a2 is a_transposed else a2.T, b1, h, projection
+
+
 def _correct_module(base, current, candidate, update, item, indices, alpha, rows, name,
-                    regularization, min_norm, frozen, finished_weight):
+                    regularization, min_norm, frozen, finished_weight, client_weight):
     b = candidate[item["b_name"]]
     waiting = [(row["task"], row["modules"][name]) for row in rows
                if row["modules"][name]["full_norm"] > min_norm]
@@ -186,6 +270,38 @@ def _correct_module(base, current, candidate, update, item, indices, alpha, rows
     reference_norm = float(functional_inner(reference, reference).clamp_min(0).sqrt())
     if reference_norm <= min_norm:
         return None, diagnostic | {"status": "negligible_reference"}
+    if client_weight is not None:
+        client_directions, client_weights = (
+            _client_directions(reference, min_norm) if client_weight else ([], [])
+        )
+
+        def staged_rows():
+            yield from (_stage_direction(record, b.device) for _, record in histories)
+            yield from client_directions
+
+        a = candidate[item["a_name"]]
+        write_norm = float(functional_inner(write, write).clamp_min(0).sqrt())
+        tolerance = max(min_norm, 2 * torch.finfo(b.dtype).eps * write_norm)
+        normalized_reference = (reference[0] / reference_norm, reference[1])
+        client_weights = weights.new_tensor(client_weights) * client_weight
+        # Histories see F+C; client ranks see only C, initially zero. The
+        # second solve receives both groups after the accepted B writeback.
+        a2, b2, after, projection = _solve_b_then_a(
+            a, b, item["scaling"], normalized_reference, staged_rows,
+            torch.cat((h, torch.zeros_like(client_weights))), torch.cat((weights, client_weights)),
+            regularization, tolerance,
+        )
+        if a2 is a and b2 is b:
+            return None, diagnostic | {"status": "no_safe_improvement"}
+        after_values = weights * after[:len(h)].clamp_max(0).square()
+        diagnostic.update(status="corrected", conflict_after=float(after_values.sum()),
+                          reference_projection_error=abs(projection),
+                          reference_projection_tolerance=tolerance)
+        if finished_weight:
+            diagnostic.update(waiting_conflict_after=float(after_values[:boundary].sum()),
+                              weighted_finished_conflict_after=float(after_values[boundary:].sum()))
+        return (a2, b2), diagnostic
+
     x = candidate[item["a_name"]].double() * item["scaling"]
     ref_left, ref_right = reference
     k_ref = ((ref_left / reference_norm) @ (x @ ref_right).T).flatten()
@@ -232,14 +348,15 @@ def _correct_module(base, current, candidate, update, item, indices, alpha, rows
         after_values = weights * after.clamp_max(0).square()
         diagnostic.update(waiting_conflict_after=float(after_values[:boundary].sum()),
                           weighted_finished_conflict_after=float(after_values[boundary:].sum()))
-    return corrected, diagnostic
+    return (candidate[item["a_name"]], corrected), diagnostic
 
 
 @torch.no_grad()
 def calibrate_candidate(base, current, candidate, update, alpha: float, *, history: dict[int, dict],
                         modules: dict, download_version: int, arrival_version: int,
                         regularization: float, min_norm: float, finished_tasks: dict | None = None,
-                        finished_weight: float = 0.) -> tuple[dict, dict]:
+                        finished_weight: float = 0., client_weight: float | None = None
+                        ) -> tuple[dict, dict]:
     if not 0 <= download_version <= arrival_version:
         raise ValueError("Invalid server calibration version interval")
     interval = range(download_version + 1, arrival_version + 1)
@@ -256,15 +373,19 @@ def calibrate_candidate(base, current, candidate, update, alpha: float, *, histo
         item = modules[name]
         corrected, result = _correct_module(
             base, current, candidate, update, item, indices, alpha, rows, name,
-            regularization, min_norm, frozen, finished_weight,
+            regularization, min_norm, frozen, finished_weight, client_weight,
         )
         diagnostics[name] = result
         if corrected is not None:
-            b_name = item["b_name"]
-            changed = (corrected != candidate[b_name]).any(dim=0).nonzero(as_tuple=True)[0].tolist()
+            changed = set()
+            for side, dim, value in zip(("a_name", "b_name"), (1, 0), corrected, strict=True):
+                name_in_state = item[side]
+                if value is not candidate[name_in_state]:
+                    dirty = (value != candidate[name_in_state]).any(dim=dim)
+                    changed.update(dirty.nonzero(as_tuple=True)[0].tolist())
+                    candidate[name_in_state] = value
             applied[name] = sorted(set(indices).union(changed))
-            result["extra_applied_indices"] = sorted(set(changed).difference(indices))
-            candidate[b_name] = corrected
+            result["extra_applied_indices"] = sorted(changed.difference(indices))
     triggered = sum(row["negative_history"] > 0 for row in diagnostics.values())
     return applied, {
         "download_version": download_version, "arrival_version": arrival_version,

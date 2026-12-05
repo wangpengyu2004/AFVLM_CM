@@ -1,4 +1,4 @@
-"""One eta*rho step now; exact applied-direction feedback for FUTURE selection.
+"""Router aggregation, with one commit of the final applied functional direction.
 
 No task-frequency multiplier, historical sensitivity denominator, age term,
 overlap switch or repeated penalty in the fusion coefficient.
@@ -133,6 +133,8 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
             min_norm=window.min_norm,
             finished_tasks=method.calibration_protection["frozen"],
             finished_weight=method.value("server_calibration_finished_weight", 0.),
+            client_weight=(method.value("server_calibration_client_weight", 1.)
+                           if method.params.get("server_calibration_mode") == "b_then_a" else None),
         )
         calibration["candidate_calibration_seconds"] = perf_counter() - start
     if method.calibration_enabled:

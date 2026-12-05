@@ -74,8 +74,10 @@ class OursRouter(OursHC):
         "conflict_penalty",
         "conflict_min_norm",
         "server_calibration_enabled",
+        "server_calibration_mode",
         "server_calibration_lambda",
         "server_calibration_finished_weight",
+        "server_calibration_client_weight",
         "local_frozen_background",
         "staleness_mode",
         "router_supervision",
@@ -124,12 +126,17 @@ class OursRouter(OursHC):
             raise ValueError("server_calibration_enabled must be boolean")
         if self.calibration_enabled and (not self.conflict_mode or selection_mode is not None):
             raise ValueError("Server calibration requires the formal conflict_router method")
+        if self.params.get("server_calibration_mode", "b_only") not in {"b_only", "b_then_a"}:
+            raise ValueError("server_calibration_mode must be b_only or b_then_a")
         regularization = self.value("server_calibration_lambda", 1.0)
         if not math.isfinite(regularization) or regularization <= 0:
             raise ValueError("server_calibration_lambda must be finite and positive")
         finished_weight = self.value("server_calibration_finished_weight", 0.)
         if not math.isfinite(finished_weight) or finished_weight < 0:
             raise ValueError("server_calibration_finished_weight must be finite and nonnegative")
+        client_weight = self.value("server_calibration_client_weight", 1.)
+        if not math.isfinite(client_weight) or client_weight < 0:
+            raise ValueError("server_calibration_client_weight must be finite and nonnegative")
         if selection_mode is not None:
             from afl_vlm.methods.ours_router.selection_ablation import MODES
 

@@ -19,9 +19,12 @@ method:
     server_step_size: 1.0
     # Ablation: use alpha=1 for accepted uploads instead of eta * rho.
     server_unit_alpha: false
-    # Optional server-side B correction against intervening other-task writes.
+    # Sequential server calibration. Old profiles without mode use b_only.
     server_calibration_enabled: true
+    server_calibration_mode: b_then_a
+    # Shared regularization for the two factor solves.
     server_calibration_lambda: 1.0
+    server_calibration_client_weight: 1.0
     # Independent, task-balanced protection after all of a task's jobs resolve.
     server_calibration_finished_weight: 1.0
     # Full-rank probe also warms the private router. Task-balanced factor

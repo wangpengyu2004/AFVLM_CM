@@ -1,4 +1,4 @@
-"""Check the B-only solver, causal history and transaction without loading LLaVA."""
+"""Check factor calibration, causal history and transactions without loading LLaVA."""
 
 from __future__ import annotations
 
@@ -14,7 +14,13 @@ from afl_vlm.federation.types import ClientSpec, Update
 from afl_vlm.methods.ours_hc import payload
 from afl_vlm.methods.ours_router.conflict import TaskConflictWindow
 from afl_vlm.methods.ours_router.method import OursRouter
-from afl_vlm.methods.ours_router.server_calibration import calibrate_candidate, record_factors
+from afl_vlm.methods.ours_router.server_calibration import (
+    _client_directions,
+    _solve_b_then_a,
+    calibrate_candidate,
+    record_factors,
+    write_factors,
+)
 from afl_vlm.models.base import clone_state
 from test_ours_router import context
 
@@ -41,13 +47,15 @@ def append(window, before, task, col, value):
     return new_window, after
 
 
-def packet(method, server, task, col, value, local_round=0):
+def packet(method, server, task, col, value, local_round=0, *, a_delta=None):
     ctx = context(round_number=local_round, task=task, version=server.version)
     choice = {MODULE: [col]}
     method.controller = SimpleNamespace(select=lambda *_: {"indices": choice})
     base = method.prepare_download(server.state, ctx)
     local = clone_state(base)
     local[B][0, col] += value
+    if a_delta is not None:
+        local[A][col] += local[A].new_tensor(a_delta)
     metadata = copy.deepcopy(method.modules)
     metadata[MODULE]["scaling"] = 1.
     return method.pack_local_update(Update(
@@ -70,11 +78,11 @@ def calibrate(base, current, candidate, update, alpha, window, version, regulari
     )
 
 
-def dense_oracle(x, e, f, histories, weights, regularization):
+def dense_oracle(x, e, f, histories, weights, regularization, initial=None):
     k_ref = (e @ x.T).flatten()
     k = torch.stack([(direction @ x.T).flatten() for direction in histories])
     p = k - ((k @ k_ref) / k_ref.dot(k_ref))[:, None] * k_ref
-    h = torch.stack([(f * direction).sum() for direction in histories])
+    h = initial if initial is not None else torch.stack([(f * g).sum() for g in histories])
     hessian = p @ p.T / regularization + torch.diag(1 / weights)
     # Enumerate every support in the tiny fixture independently of the active set code.
     for size in range(len(h) + 1):
@@ -90,6 +98,83 @@ def dense_oracle(x, e, f, histories, weights, regularization):
 
 
 class CalibrationChecks(unittest.TestCase):
+    def test_all_nonzero_uploaded_components_receive_norm_weight(self):
+        a = torch.eye(4, dtype=torch.float64)
+        b0 = torch.zeros_like(a)
+        b1 = torch.diag(a.new_tensor([1., 2., 3., 0.]))
+        directions, weights = _client_directions(write_factors(a, b0, a, b1, 2.), 1e-12)
+        self.assertEqual(weights, [1 / 6, 2 / 6, 3 / 6])
+        for i, (left, right) in enumerate(directions):
+            torch.testing.assert_close(left @ right.T, torch.diag(a[i]))
+
+    def test_a_inherits_stored_b_and_client_loss_uses_net_change(self):
+        eye = torch.eye(2, dtype=torch.float64)
+        histories = [eye.new_tensor([[1., 1.], [1., -2.]]),
+                     eye.new_tensor([[-2., 3.], [0., -3.]])]
+        histories = [g / g.norm() for g in histories]
+        client = [torch.diag(eye[0]), torch.diag(eye[1])]
+        directions = histories + client
+        reference = eye / eye.norm()
+        weights = eye.new_full((4,), .5)
+        h0 = eye.new_tensor([(eye * g).sum() for g in histories] + [0., 0.])
+
+        for dtype in (torch.float64, torch.float32):
+            with self.subTest(dtype=dtype):
+                a = torch.tensor([[.25, .5], [.25, 1.5]], dtype=dtype)
+                b = torch.diag(torch.tensor([1.5, 1.25], dtype=dtype))
+                zb = dense_oracle(a.double(), reference, eye, directions, weights, 1., h0)
+                b1 = (b.double() + zb).to(dtype)
+                cb = (b1.double() - b.double()) @ a.double()
+                h1 = h0 + torch.stack([(cb * g).sum() for g in directions])
+                self.assertLess(float(h1[3]), -.025)
+                za = dense_oracle(b1.T.double(), reference.T, eye,
+                                  [g.T for g in directions], weights, 1., h1).T
+                a2 = (a.double() + za).to(dtype)
+                correction = b1.double() @ a2.double() - b.double() @ a.double()
+                expected = h0 + torch.stack([(correction * g).sum() for g in directions])
+
+                actual_a, actual_b, actual, projection = _solve_b_then_a(
+                    a, b, 1., (reference, eye), lambda: ((g, eye) for g in directions),
+                    h0, weights, 1., 1e-7,
+                )
+                torch.testing.assert_close(actual_a, a2)
+                torch.testing.assert_close(actual_b, b1)
+                torch.testing.assert_close(actual, expected)
+                self.assertGreater(float(actual[3]), float(h1[3]))
+                self.assertAlmostEqual(projection, float((correction * reference).sum()))
+
+    def test_a_alone_can_correct_fresh_upload_and_history_includes_unuploaded_row(self):
+        state = initial_state()
+        state[A] = state[A].new_tensor([[2., -1.], [1., 0.], [0., 0.]])
+        state[B][0, :2] = state[B].new_tensor([1., .5])
+        params = {"rank_aggregation_mode": "conflict_router", "server_calibration_enabled": True,
+                  "server_calibration_mode": "b_then_a", "server_calibration_finished_weight": 1.}
+        clients = [ClientSpec(f"{task}/client_0", task, task, 32, 1, 0, 0, 1)
+                   for task in ("cls", "vqa")]
+        method = OursRouter(params)
+        method.configure_server(state, clients)
+        method.configure_schedule([context(task="cls"), context(task="vqa")])
+        server = FederatedServer(None, method, 2, state)
+        server.receive(packet(method, server, "cls", 0, 0., a_delta=[-1., 1.]))
+        update = packet(method, server, "vqa", 0, 1.)
+        before = server.state
+        ordinary = payload.fuse(before, update, {MODULE: 1.})
+        result = server.receive(update)[0]
+        router = result.metadata["router_diagnostics"]
+        calibration = router["server_calibration"]
+        detail = calibration["modules"][MODULE]
+        self.assertEqual(calibration["intervening_updates"], 0)
+        self.assertEqual(detail["status"], "corrected")
+        self.assertEqual(detail["extra_applied_indices"], [1])
+        self.assertEqual(router["selected_indices"], {MODULE: [0]})
+        torch.testing.assert_close(server.state[B], ordinary[B])
+        self.assertNotEqual(float(server.state[A][1, 1]), 0.)
+        self.assertEqual((server.version, server.accepted_updates, method.conflict_window.clock),
+                         (2, 2, 2))
+        frozen = method.calibration_protection["frozen"]["vqa"]["modules"][MODULE][0]
+        left, right = record_factors(frozen["left"], frozen["right"])
+        torch.testing.assert_close(left @ right.T, write_delta(before, server.state))
+
     def test_joint_solution_includes_nonnegative_peer_and_cross_component_conflict(self):
         for dtype in (torch.float64, torch.float16):
             with self.subTest(dtype=dtype):
