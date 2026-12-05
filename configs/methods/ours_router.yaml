@@ -17,9 +17,13 @@ method:
     conflict_min_norm: 0.000000000001
     # One coefficient for every uploaded module/component, no extra hard cap.
     server_step_size: 1.0
+    # Ablation: use alpha=1 for accepted uploads instead of eta * rho.
+    server_unit_alpha: false
     # Optional server-side B correction against intervening other-task writes.
     server_calibration_enabled: true
     server_calibration_lambda: 1.0
+    # Independent, task-balanced protection after all of a task's jobs resolve.
+    server_calibration_finished_weight: 1.0
     # Full-rank probe also warms the private router. Task-balanced factor
     # averaging forms a common version-zero LoRA, outside the formal Plan.
     probe_local_epochs: 1

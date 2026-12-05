@@ -220,8 +220,8 @@ class ConflictServerChecks(unittest.TestCase):
         self.clients = [ClientSpec(f"{q}/client_0", q, q, 128, 1, 0, 0, 1)
                         for q in ("a", "b")]
 
-    def setup_method(self):
-        method = OursRouter({"rank_aggregation_mode": "conflict_router"})
+    def setup_method(self, **params):
+        method = OursRouter({"rank_aggregation_mode": "conflict_router", **params})
         method.configure_server(self.base, self.clients)
         method.configure_schedule([SimpleNamespace(client_id=c.id, task=c.task, local_round=n)
                                    for c in self.clients for n in range(4)])
@@ -268,6 +268,25 @@ class ConflictServerChecks(unittest.TestCase):
                                            before[name][:, [0, 2]] + .1 * math.exp(-1)))
             self.assertTrue(torch.equal(server.state[name][:, 1], self.base[name][:, 1]))
         self.assertEqual(method.conflict_window.clock, server.accepted_updates)
+
+    def test_unit_alpha_applies_full_delta_and_retains_original_diagnostics(self):
+        method, server = self.setup_method(server_unit_alpha=True)
+        first, stale = self.packet(method), self.packet(method, "b")
+        server.receive(first)
+        before = server.state
+        result = server.receive(stale)[0]
+        diagnostics = result.metadata["router_diagnostics"]
+        self.assertAlmostEqual(diagnostics["original_alpha"], math.exp(-1.), places=6)
+        self.assertAlmostEqual(diagnostics["reliability"], math.exp(-1.), places=6)
+        self.assertEqual(diagnostics["uniform_alpha"], 1.)
+        self.assertEqual(result.applied_weight, 1.)
+        for item in method.modules.values():
+            name = item["b_name"]
+            torch.testing.assert_close(server.state[name][:, [0, 2]],
+                                       before[name][:, [0, 2]] + .1)
+        rejected = self.packet(method, "b", number=1, delta=0.)
+        self.assertEqual(server.receive(rejected)[0].applied_weight, 0.)
+        self.assertEqual(server.version, 2)
 
     def test_records_are_actual_server_before_after_not_raw_client_proposals(self):
         method, server = self.setup_method()

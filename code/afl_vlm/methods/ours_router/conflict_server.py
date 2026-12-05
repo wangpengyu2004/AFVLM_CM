@@ -26,6 +26,50 @@ def full_functional_drift(base: dict, current: dict, modules: dict) -> float:
     ))
 
 
+def oldest_download_after(method: Any, key: tuple[str, int], default: int | float) -> int | float:
+    return min((version for job, (version, _) in method.downloads.items() if job != key),
+               default=default)
+
+
+def advance_task_protection(method: Any, key: tuple[str, int], record: dict | None,
+                            accepted_at: int, device: Any) -> tuple[dict, dict | None]:
+    from afl_vlm.methods.ours_router.server_calibration import advance_finished_protection
+
+    task = method.planned[key]
+    finished = not any(other_task == task and job != key and job not in method.resolved
+                       for job, other_task in method.planned.items())
+    return advance_finished_protection(
+        method.calibration_protection, task, record=record, finished=finished,
+        accepted_at=accepted_at, min_norm=method.conflict_window.min_norm, device=device,
+    )
+
+
+def resolve_terminal(method: Any, client: str, local_round: int, outcome: str,
+                     virtual_time: float | None) -> dict:
+    """Resolve a scheduler-confirmed terminal job that did not reach receive()."""
+    key = (client, local_round)
+    terminal_outcomes = {"rejected", "failed", "cancelled", "terminated"}
+    if key not in method.planned or outcome not in terminal_outcomes:
+        raise ValueError("Expected a known job with an unsuccessful terminal outcome")
+    report = {"client_id": client, "local_round": local_round, "outcome": outcome,
+              "virtual_time": virtual_time, "already_resolved": key in method.resolved}
+    if report["already_resolved"]:
+        return report
+    grams = method.conflict_window.grams
+    device = next(iter(grams.values())).device if grams else "cpu"
+    protection, finished = advance_task_protection(method, key, None, method.accepted_count, device)
+    method.calibration_protection = protection
+    oldest = oldest_download_after(method, key, default=math.inf)
+    method.calibration_history = {v: row for v, row in method.calibration_history.items()
+                                  if v > oldest}
+    method.resolved.add(key)
+    method.downloads.pop(key, None)
+    method.choices.pop(key, None)
+    if finished is not None:
+        report["finished_task"] = finished
+    return report
+
+
 def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
     payload.validate(update, method.modules)
     key = (update.client_id, update.local_round)
@@ -61,8 +105,10 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
     if not math.isfinite(distance):
         raise ValueError("Non-finite functional staleness")
     rho = math.exp(-method.value("gamma", 1) * distance)
-    alpha = method.value("server_step_size", 1) * rho
-    accepted = energy >= method.value("min_update_energy", 1e-16) and alpha > 0
+    original_alpha = method.value("server_step_size", 1) * rho
+    unit_alpha = method.params.get("server_unit_alpha", False)
+    alpha = 1.0 if unit_alpha else original_alpha
+    accepted = energy >= method.value("min_update_energy", 1e-16) and original_alpha > 0
     alphas = dict.fromkeys(modules, alpha if accepted else 0.0)
     candidate = (payload.fuse(context.global_state, update, alphas) if accepted
                  else clone_state(context.global_state))
@@ -71,7 +117,10 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
     applied_indices = update.metadata["hc_selection"]
     calibration = None
     next_history = None
+    next_protection = None
+    finished = None
     need_record = False
+    track_task = method.finished_protection_enabled and key in method.planned
     if accepted and method.calibration_enabled:
         from afl_vlm.methods.ours_router.server_calibration import calibrate_candidate
 
@@ -82,28 +131,32 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
             download_version=version, arrival_version=context.version,
             regularization=method.value("server_calibration_lambda", 1.0),
             min_norm=window.min_norm,
+            finished_tasks=method.calibration_protection["frozen"],
+            finished_weight=method.value("server_calibration_finished_weight", 0.),
         )
         calibration["candidate_calibration_seconds"] = perf_counter() - start
     if method.calibration_enabled:
         # Only jobs already in flight can need older writes. Future downloads
         # start from the current or newly committed version.
         resulting_version = context.version + int(accepted)
-        oldest_download = min(
-            (job_version for job, (job_version, _) in method.downloads.items() if job != key),
-            default=resulting_version,
-        )
+        oldest_download = oldest_download_after(method, key, resulting_version)
         next_history = {v: row for v, row in method.calibration_history.items()
                         if v > oldest_download}
         need_record = accepted and resulting_version > oldest_download
     append_start = perf_counter() if calibration is not None else None
     pending = (window.append(context.global_state, candidate, applied_indices,
                              update.task, update.update_id, method.accepted_count + 1,
-                             cache_full_norms=need_record)
+                             cache_full_norms=need_record or track_task)
                if accepted else window)
     if need_record:
         next_history[resulting_version] = pending.rows[-1]
     if calibration is not None:
         calibration["history_append_seconds"] = perf_counter() - append_start
+    if track_task:
+        next_protection, finished = advance_task_protection(
+            method, key, pending.rows[-1] if accepted else None,
+            method.accepted_count + int(accepted), next(iter(context.global_state.values())).device,
+        )
     selection = copy.deepcopy(method.choices[key].get("conflict_selection", {}))
     diagnostic = {
         "method": method.name, "aggregation_mode": "conflict_router",
@@ -140,6 +193,11 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         )
         calibration["retained_version_records"] = len(next_history)
         diagnostic["server_calibration"] = calibration
+    if finished is not None:
+        diagnostic["finished_task_protection"] = finished
+    if unit_alpha:
+        diagnostic["server_unit_alpha"] = True
+        diagnostic["original_alpha"] = original_alpha
     ablation = method.choices[key].get("ablation_selection")
     if ablation is not None:
         diagnostic["ablation_selection"] = ablation
@@ -151,11 +209,14 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         method.conflict_window = pending
         if next_history is not None:
             method.calibration_history = next_history
+        if next_protection is not None:
+            method.calibration_protection = next_protection
         method.seen.add(update.update_id)
         method.downloads.pop(key)
         method.choices.pop(key)
-        if accepted:
+        if accepted or track_task:
             method.resolved.add(key)
+        if accepted:
             method.accepted_count += 1
 
     return [ServerMutation(candidate, alpha if accepted else 0.0, [update.update_id],

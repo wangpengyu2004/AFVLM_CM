@@ -65,6 +65,7 @@ class OursRouter(OursHC):
         "rank_aggregation_mode",
         "selection_window_size",
         "server_step_size",
+        "server_unit_alpha",
         "history_strength",
         "base_precision",
         "alpha_max",
@@ -74,6 +75,7 @@ class OursRouter(OursHC):
         "conflict_min_norm",
         "server_calibration_enabled",
         "server_calibration_lambda",
+        "server_calibration_finished_weight",
         "local_frozen_background",
         "staleness_mode",
         "router_supervision",
@@ -89,8 +91,10 @@ class OursRouter(OursHC):
         self.selection_registry = None
         self.conflict_window = None
         self.calibration_history = {}
+        self.calibration_protection = {"recent": {}, "frozen": {}}
         self.capabilities = replace(
-            type(self).capabilities, requires_job_resolution=self.scoped_mode
+            type(self).capabilities,
+            requires_job_resolution=self.scoped_mode or self.finished_protection_enabled,
         )
 
     @property
@@ -105,8 +109,17 @@ class OursRouter(OursHC):
     def calibration_enabled(self) -> bool:
         return self.params.get("server_calibration_enabled", False)
 
+    @property
+    def finished_protection_enabled(self) -> bool:
+        return self.calibration_enabled and self.value("server_calibration_finished_weight", 0.) > 0
+
     def validate_runtime(self) -> None:
         selection_mode = self.params.get("selection_ablation_mode")
+        unit_alpha = self.params.get("server_unit_alpha", False)
+        if type(unit_alpha) is not bool:
+            raise ValueError("server_unit_alpha must be boolean")
+        if unit_alpha and (not self.conflict_mode or selection_mode is not None):
+            raise ValueError("server_unit_alpha requires the formal conflict_router method")
         if type(self.calibration_enabled) is not bool:
             raise ValueError("server_calibration_enabled must be boolean")
         if self.calibration_enabled and (not self.conflict_mode or selection_mode is not None):
@@ -114,6 +127,9 @@ class OursRouter(OursHC):
         regularization = self.value("server_calibration_lambda", 1.0)
         if not math.isfinite(regularization) or regularization <= 0:
             raise ValueError("server_calibration_lambda must be finite and positive")
+        finished_weight = self.value("server_calibration_finished_weight", 0.)
+        if not math.isfinite(finished_weight) or finished_weight < 0:
+            raise ValueError("server_calibration_finished_weight must be finite and nonnegative")
         if selection_mode is not None:
             from afl_vlm.methods.ours_router.selection_ablation import MODES
 
@@ -328,6 +344,10 @@ class OursRouter(OursHC):
     def on_job_resolved(
         self, client_id: str, local_round: int, outcome: str, virtual_time: float | None = None
     ) -> dict:
+        if self.finished_protection_enabled:
+            from afl_vlm.methods.ours_router.conflict_server import resolve_terminal
+
+            return resolve_terminal(self, client_id, local_round, outcome, virtual_time)
         if not self.scoped_mode:
             return {}
         from afl_vlm.methods.ours_router.scoped_server import resolve_terminal
@@ -589,6 +609,10 @@ class OursRouter(OursHC):
             state["router_protocol"]["calibration_history"] = copy.deepcopy(
                 self.calibration_history
             )
+        if self.finished_protection_enabled:
+            state["router_protocol"]["calibration_protection"] = copy.deepcopy(
+                self.calibration_protection
+            )
         # Router parameters/optimizers live in client_private, never global checkpoints.
         return state
 
@@ -607,6 +631,8 @@ class OursRouter(OursHC):
             raise ValueError("Conflict state is missing its exact functional window")
         if self.calibration_enabled and "calibration_history" not in protocol:
             raise ValueError("Checkpoint predates complete calibration history; start a new run")
+        if self.finished_protection_enabled and "calibration_protection" not in protocol:
+            raise ValueError("Checkpoint predates finished-task protection; start a new run")
         if (self.scoped_mode and not source_scoped) or (
             source_scoped
             and (protocol.get("schema_version") != 3 or "selection_registry" not in protocol)
@@ -618,11 +644,12 @@ class OursRouter(OursHC):
         super().load_state_dict(state)
         for name, value in protocol.items():
             if name in {"schema_version", "selection_registry", "conflict_window",
-                        "calibration_history"}:
+                        "calibration_history", "calibration_protection"}:
                 continue
             setattr(self, name, copy.deepcopy(value))
         self.capabilities = replace(
-            type(self).capabilities, requires_job_resolution=self.scoped_mode
+            type(self).capabilities,
+            requires_job_resolution=self.scoped_mode or self.finished_protection_enabled,
         )
         if self.conflict_mode:
             from afl_vlm.methods.ours_router.conflict import TaskConflictWindow
@@ -652,6 +679,10 @@ class OursRouter(OursHC):
                                for row in history.values())):
                     raise ValueError("Invalid restored version history for server calibration")
                 self.calibration_history = copy.deepcopy(nested_to_device(history, "cpu"))
+                if self.finished_protection_enabled:
+                    self.calibration_protection = copy.deepcopy(
+                        nested_to_device(protocol["calibration_protection"], "cpu")
+                    )
         if source_scoped:
             ranks = {name: row["rank"] for name, row in self.modules.items()}
             self.selection_registry = RecentSelectionRegistry(

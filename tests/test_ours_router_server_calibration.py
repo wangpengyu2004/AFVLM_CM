@@ -41,6 +41,26 @@ def append(window, before, task, col, value):
     return new_window, after
 
 
+def packet(method, server, task, col, value, local_round=0):
+    ctx = context(round_number=local_round, task=task, version=server.version)
+    choice = {MODULE: [col]}
+    method.controller = SimpleNamespace(select=lambda *_: {"indices": choice})
+    base = method.prepare_download(server.state, ctx)
+    local = clone_state(base)
+    local[B][0, col] += value
+    metadata = copy.deepcopy(method.modules)
+    metadata[MODULE]["scaling"] = 1.
+    return method.pack_local_update(Update(
+        f"{ctx.client_id}-r{local_round}", ctx.client_id, task, task, 32,
+        local_round, ctx.base_version, 1.,
+        base, local, {}, 42, "samples", [], 4,
+        metadata={"lora_metadata": metadata, "hc_selection": choice,
+                  "module_sensitivity": {MODULE: 1.}, "sensitivity_valid": True,
+                  "sensitivity_transform": {}, "sensitivity_observations": {},
+                  "hc_local": {"trajectory": []}},
+    ), ctx)
+
+
 def calibrate(base, current, candidate, update, alpha, window, version, regularization):
     return calibrate_candidate(
         base, current, candidate, update, alpha, modules=window.modules,
@@ -113,6 +133,27 @@ class CalibrationChecks(unittest.TestCase):
                                      window, window.clock, .3)
                 self.assertEqual(fresh["modules"][MODULE]["status"], "no_history")
 
+                # The same direction can contribute to both objectives, each
+                # with its own task normalization.
+                frozen = {"cls": {"modules": {MODULE: [window.rows[3]["modules"][MODULE]]}}}
+                combined = clone_state(ordinary)
+                _, combined_report = calibrate_candidate(
+                    start, current, combined, update, 1., modules=schema,
+                    history={row["accepted_at"]: row for row in window.rows},
+                    download_version=1, arrival_version=window.clock,
+                    regularization=.3, min_norm=window.min_norm,
+                    finished_tasks=frozen, finished_weight=2.,
+                )
+                normalized = [g / g.norm() for g in directions]
+                correction = dense_oracle(ordinary[A].double(), f / f.norm(), f,
+                                          normalized + [normalized[-1]],
+                                          f.new_tensor([.25, .25, .5, 2.]), .3)
+                expected = (ordinary[B].double() + correction).to(dtype)
+                torch.testing.assert_close(combined[B], expected)
+                combined_detail = combined_report["modules"][MODULE]
+                self.assertEqual(combined_detail["waiting_valid_history"], 3)
+                self.assertEqual(combined_detail["finished_valid_history"], 1)
+
     def test_window_cache_norm_covers_cross_terms(self):
         state = initial_state()
         state[A][1] = state[A][0]
@@ -170,29 +211,10 @@ class CalibrationChecks(unittest.TestCase):
         method.configure_server(state, clients)
         server = FederatedServer(None, method, 2, state)
 
-        def packet(task, col, value, local_round=0):
-            ctx = context(round_number=local_round, task=task, version=server.version)
-            choice = {MODULE: [col]}
-            method.controller = SimpleNamespace(select=lambda *_: {"indices": choice})
-            base = method.prepare_download(server.state, ctx)
-            local = clone_state(base)
-            local[B][0, col] += value
-            metadata = copy.deepcopy(method.modules)
-            metadata[MODULE]["scaling"] = 1.
-            return method.pack_local_update(Update(
-                f"{ctx.client_id}-r{local_round}", ctx.client_id, task, task, 32,
-                local_round, ctx.base_version, 1.,
-                base, local, {}, 42, "samples", [], 4,
-                metadata={"lora_metadata": metadata, "hc_selection": choice,
-                          "module_sensitivity": {MODULE: 1.}, "sensitivity_valid": True,
-                          "sensitivity_transform": {}, "sensitivity_observations": {},
-                          "hc_local": {"trajectory": []}},
-            ), ctx)
-
-        stale = packet("vqa", 0, 1.)
-        server.receive(packet("cls", 2, -1.))
+        stale = packet(method, server, "vqa", 0, 1.)
+        server.receive(packet(method, server, "cls", 2, -1.))
         for local_round in range(1, 27):
-            server.receive(packet("cls", 1, .01, local_round))
+            server.receive(packet(method, server, "cls", 1, .01, local_round))
         self.assertEqual(list(method.calibration_history), list(range(1, 28)))
         self.assertEqual(len(method.conflict_window.rows), 3)
         self.assertNotIn(1, [row["accepted_at"] for row in method.conflict_window.rows])
@@ -227,6 +249,56 @@ class CalibrationChecks(unittest.TestCase):
         self.assertEqual(record["indices"], [0, 1, 2])
         left, right = record_factors(record["left"], record["right"])
         torch.testing.assert_close(left @ right.T, write_delta(state_before, server.state))
+
+    def test_finished_protection_keeps_distinct_writes_and_corrects_a_fresh_upload(self):
+        state = initial_state()
+        params = {"rank_aggregation_mode": "conflict_router", "server_calibration_enabled": True,
+                  "conflict_per_task_window": 1, "conflict_max_age": 0,
+                  "server_calibration_finished_weight": 2.}
+        clients = [ClientSpec(f"{task}/client_0", task, task, 32, 1, 0, 0, 1)
+                   for task in ("cls", "vqa")]
+        method = OursRouter(params)
+        method.configure_server(state, clients)
+        method.configure_schedule([
+            context(round_number=r, task=task)
+            for task, rounds in (("cls", 4), ("vqa", 2)) for r in range(rounds)
+        ])
+        server = FederatedServer(None, method, 2, state)
+
+        server.receive(packet(method, server, "cls", 1, 1.))
+        server.receive(packet(method, server, "cls", 2, -1., 1))
+        server.receive(packet(method, server, "cls", 2, -.5, 2))
+        self.assertFalse(method.calibration_history)
+        self.assertFalse(method.calibration_protection["frozen"])
+        self.assertEqual(len(method.conflict_window.rows), 1)
+
+        rejected = server.receive(packet(method, server, "cls", 2, 0., 3))[0]
+        self.assertEqual(server.version, 3)
+        diagnostic = rejected.metadata["router_diagnostics"]["finished_task_protection"]
+        self.assertEqual(diagnostic["representatives"][MODULE], ["cls/client_0-r2",
+                                                               "cls/client_0-r0"])
+        self.assertNotIn("cls", method.calibration_protection["recent"])
+
+        fresh = packet(method, server, "vqa", 0, 1.)
+        restored = OursRouter(params)
+        restored.load_state_dict(method.state_dict())
+        self.assertTrue(restored.capabilities.requires_job_resolution)
+        expected = restored.on_arrival(fresh, server.context())[0].new_state[B]
+        report = server.receive(fresh)[0].metadata["router_diagnostics"]["server_calibration"]
+        detail = report["modules"][MODULE]
+        self.assertEqual(report["intervening_updates"], 0)
+        self.assertEqual(report["protected_finished_tasks"], ["cls"])
+        self.assertEqual(detail["waiting_valid_history"], 0)
+        self.assertEqual(detail["finished_valid_history"], 2)
+        self.assertEqual(detail["finished_negative_history"], 1)
+        self.assertEqual(detail["status"], "corrected")
+        self.assertLess(detail["weighted_finished_conflict_after"],
+                        detail["weighted_finished_conflict_before"])
+        torch.testing.assert_close(server.state[B], expected)
+
+        report = server.resolve_job("vqa/client_0", 1, "cancelled", 9.)
+        self.assertEqual(report["finished_task"]["task"], "vqa")
+        self.assertEqual(server.version, 4)
 
 
 if __name__ == "__main__":

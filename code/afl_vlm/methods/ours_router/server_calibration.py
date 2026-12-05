@@ -81,7 +81,7 @@ def _reference_factors(base, update, item, index, alpha):
                          item["scaling"])
 
 
-def _stage_direction(record: dict, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+def _stage_direction(record: dict, device: torch.device | str) -> tuple[torch.Tensor, torch.Tensor]:
     left, right = record_factors(
         record["left"].to(device=device, dtype=torch.float64),
         record["right"].to(device=device, dtype=torch.float64),
@@ -89,12 +89,65 @@ def _stage_direction(record: dict, device: torch.device) -> tuple[torch.Tensor, 
     return left / record["full_norm"], right
 
 
+@torch.no_grad()
+def advance_finished_protection(state: dict, task: str, *, record: dict | None, finished: bool,
+                                accepted_at: int, min_norm: float,
+                                device: torch.device | str) -> tuple[dict, dict | None]:
+    """Keep three recent writes, freezing up to two distinct directions per module."""
+    recent = dict(state["recent"])
+    frozen = dict(state["frozen"])
+    if record is not None:
+        recent[task] = (recent.get(task, []) + [record])[-3:]
+    if not finished:
+        return {"recent": recent, "frozen": frozen}, None
+
+    rows = recent.pop(task, [])
+    representatives = {}
+    if rows:
+        for name in rows[-1]["modules"]:
+            selected = []
+            first_direction = None
+            for row in reversed(rows):
+                item = row["modules"][name]
+                if item["full_norm"] <= min_norm:
+                    continue
+                direction = _stage_direction(item, device)
+                if first_direction is not None and abs(float(
+                    functional_inner(first_direction, direction)
+                )) >= 0.95:
+                    continue
+                selected.append({**item, "update_id": row["update_id"],
+                                 "accepted_at": row["accepted_at"]})
+                if len(selected) == 2:
+                    break
+                first_direction = direction
+            if selected:
+                representatives[name] = selected
+    frozen[task] = {"finished_at": accepted_at, "modules": representatives}
+    return {"recent": recent, "frozen": frozen}, {
+        "task": task, "finished_at": accepted_at,
+        "representatives": {name: [item["update_id"] for item in records]
+                            for name, records in representatives.items()},
+    }
+
+
+def _task_weights(histories: list[tuple[str, dict]], total: float) -> tuple[list[float], dict]:
+    counts = Counter(task for task, _ in histories)
+    return [total / (len(counts) * counts[task]) for task, _ in histories], dict(counts)
+
+
 def _correct_module(base, current, candidate, update, item, indices, alpha, rows, name,
-                    regularization, min_norm):
+                    regularization, min_norm, frozen, finished_weight):
     b = candidate[item["b_name"]]
-    histories = [(row["task"], row["modules"][name]) for row in rows
-                 if row["modules"][name]["full_norm"] > min_norm]
+    waiting = [(row["task"], row["modules"][name]) for row in rows
+               if row["modules"][name]["full_norm"] > min_norm]
+    protected = [(task, record) for task, snapshot in frozen.items()
+                 for record in snapshot["modules"].get(name, [])
+                 if record["full_norm"] > min_norm]
+    histories = waiting + protected
     diagnostic = {"valid_history": len(histories), "negative_history": 0}
+    if finished_weight:
+        diagnostic.update(waiting_valid_history=len(waiting), finished_valid_history=len(protected))
     if not histories:
         return None, diagnostic | {"status": "no_history"}
     index = torch.tensor(indices, device=b.device, dtype=torch.long)
@@ -105,14 +158,30 @@ def _correct_module(base, current, candidate, update, item, indices, alpha, rows
                      for _, record in histories])
     negative = int((h < 0).sum())
     diagnostic["negative_history"] = negative
+    boundary = len(waiting)
+    if finished_weight:
+        finished_negative = int((h[boundary:] < 0).sum())
+        diagnostic.update(waiting_negative_history=negative - finished_negative,
+                          finished_negative_history=finished_negative)
     if not negative:
         return None, diagnostic | {"status": "no_conflict"}
 
-    counts = Counter(task for task, _ in histories)
-    weights = h.new_tensor([1 / (len(counts) * counts[task]) for task, _ in histories])
-    conflict_before = float(weights @ h.clamp_max(0).square())
-    diagnostic.update(history_task_counts=dict(counts), conflict_before=conflict_before,
+    waiting_weights, waiting_counts = _task_weights(waiting, 1.)
+    finished_weights, finished_counts = _task_weights(protected, finished_weight)
+    weights = h.new_tensor(waiting_weights + finished_weights)
+    before_penalty = h.clamp_max(0).square()
+    conflict_before = float(weights @ before_penalty)
+    diagnostic.update(history_task_counts=waiting_counts, conflict_before=conflict_before,
                       conflict_after=conflict_before)
+    if finished_weight:
+        before_values = weights * before_penalty
+        waiting_before = float(before_values[:boundary].sum())
+        finished_before = float(before_values[boundary:].sum())
+        diagnostic.update(finished_task_counts=finished_counts,
+                          waiting_conflict_before=waiting_before,
+                          waiting_conflict_after=waiting_before,
+                          weighted_finished_conflict_before=finished_before,
+                          weighted_finished_conflict_after=finished_before)
     reference = _reference_factors(base, update, item, index, alpha)
     reference_norm = float(functional_inner(reference, reference).clamp_min(0).sqrt())
     if reference_norm <= min_norm:
@@ -159,19 +228,26 @@ def _correct_module(base, current, candidate, update, item, indices, alpha, rows
     diagnostic.update(status="corrected", conflict_after=conflict_after,
                       reference_projection_error=projection_error,
                       reference_projection_tolerance=projection_tolerance)
+    if finished_weight:
+        after_values = weights * after.clamp_max(0).square()
+        diagnostic.update(waiting_conflict_after=float(after_values[:boundary].sum()),
+                          weighted_finished_conflict_after=float(after_values[boundary:].sum()))
     return corrected, diagnostic
 
 
 @torch.no_grad()
 def calibrate_candidate(base, current, candidate, update, alpha: float, *, history: dict[int, dict],
                         modules: dict, download_version: int, arrival_version: int,
-                        regularization: float, min_norm: float) -> tuple[dict, dict]:
+                        regularization: float, min_norm: float, finished_tasks: dict | None = None,
+                        finished_weight: float = 0.) -> tuple[dict, dict]:
     if not 0 <= download_version <= arrival_version:
         raise ValueError("Invalid server calibration version interval")
     interval = range(download_version + 1, arrival_version + 1)
     if any(version not in history for version in interval):
         raise ValueError("Server calibration history is missing an intervening version")
     rows = [history[version] for version in interval if history[version]["task"] != update.task]
+    frozen = {task: snapshot for task, snapshot in (finished_tasks or {}).items()
+              if finished_weight and task != update.task and snapshot["modules"]}
     applied = dict(update.metadata["hc_selection"])
     diagnostics = {}
     for name, indices in applied.items():
@@ -180,7 +256,7 @@ def calibrate_candidate(base, current, candidate, update, alpha: float, *, histo
         item = modules[name]
         corrected, result = _correct_module(
             base, current, candidate, update, item, indices, alpha, rows, name,
-            regularization, min_norm,
+            regularization, min_norm, frozen, finished_weight,
         )
         diagnostics[name] = result
         if corrected is not None:
@@ -194,6 +270,8 @@ def calibrate_candidate(base, current, candidate, update, alpha: float, *, histo
         "download_version": download_version, "arrival_version": arrival_version,
         "intervening_updates": len(interval),
         "regularization": regularization, "eligible_records": len(rows),
+        **({"finished_weight": finished_weight, "protected_finished_tasks": sorted(frozen)}
+           if finished_weight else {}),
         "checked_modules": len(diagnostics), "triggered_modules": triggered,
         "triggered_fraction": triggered / len(diagnostics) if diagnostics else 0.,
         "corrected_modules": sum(row["status"] == "corrected" for row in diagnostics.values()),
