@@ -17,6 +17,7 @@ def pack_indexed(update: Any) -> Any:
         raise ValueError("Router uploads must not contain Hard Concrete amplitudes")
     if update.metadata.get("hc_payload_format"):
         raise ValueError("Indexed upload was already packed")
+    snapshot = update.metadata.pop("router_inference_snapshot", None)
     compact, elements, full, indices = {}, 0, 0, 0
     for name, item in update.metadata["lora_metadata"].items():
         selected = update.metadata["hc_selection"][name]
@@ -51,4 +52,10 @@ def pack_indexed(update: Any) -> Any:
         "includes_gate_parameters": False,
         "control_json_bytes": len(json.dumps(update.metadata).encode("utf-8")),
     }
+    if snapshot is not None:
+        from afl_vlm.methods.ours_router.router_snapshots import communication
+
+        update.metadata["router_inference_snapshot"] = snapshot
+        update.metadata["hc_communication"].update(includes_router_parameters=True,
+                                                   **communication(snapshot))
     return update

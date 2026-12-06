@@ -3,9 +3,10 @@
 使用独立入口比较随机支持、Router 支持和全分量训练，见
 [分量选择消融](router_selection_ablation.md)。
 
-当前默认实现依据《详细讲解这篇论文的方法》对话在 **2026-11-04** 确认的设计：
+客户端与选择流程沿用 **2026-11-04** 确认的设计：
 **完整预估并预热 Router → 初始化共同全局 LoRA → 贡献评分减冲突惩罚选择
 → 完整下载背景下训练选中紧凑 LoRA → 按完整功能距离立即增量聚合 → 更新近期方向。**
+新模板在普通聚合与提交之间加上多任务 Router 分量缩放。
 
 新增默认配置 `local_frozen_background: true`、
 `staleness_mode: full_functional_absolute`。缺少这两个字段的旧冻结 profile
@@ -63,6 +64,33 @@ YAML 的 client_parallel + executor_policy: capability 是统一入口，不表�
 
 ## 可选服务器校正
 
+### 多任务 Router 分量缩放（新模板）
+
+`server_calibration_enabled: true` 与 `server_calibration_mode: multitask_router_gate`
+启用此模式。全秩预热后为每个客户端登记一份推理快照。正式上传只附带推理头参数、模块映射、
+模块尺度和有效标记，以及客户端、任务与本地轮次。服务器仅在到达时更新快照，同一事件中允许
+使用当前上传带来的新快照。已结束任务保留最后一份有效快照，仍参与后续候选评分。
+
+服务器先按原 `alpha` 得到普通聚合候选。所有缓存 Router 对同一候选的 A/B 分量特征评分，
+用同一快照的 `scale + eps` 恢复量纲，再在每个模块内对同任务的有效客户端取均值。
+只给本次普通聚合确实改变、且当前任务和至少一个其他任务均有有效评分的分量求缩放系数。
+对整个上传联合求解 `lambda * ||z||² / 2 - s_qᵀ z + mu * mean_p(max(0, -s_pᵀ z))`。
+因此同一个任务先跨模块汇总有符号变化，再对预计损失上升计入惩罚。零延迟上传同样适用。
+这个目标评估的是额外缩放的预测损失变化。新版不叠加等待区间或已结束任务的几何惩罚。
+
+只将选中的候选 B 列乘以 `1 + z`，并复核实际存储精度下的预算和目标下降。每列的缩放
+上限为 `min(tau, xi * ||F_j|| / (||W'_j|| + eps))`。其中 `F_j` 是该分量的普通写回变化，
+`W'_j` 是普通候选的完整分量。`router_gate_tau`、`router_gate_xi`、`router_gate_peer_weight`
+分别默认 `0.05`、`1.0`、`1.0`。`server_calibration_lambda` 默认 `1.0`。
+无足够评分时直接提交普通候选。每次上传仍只提交一次，Router 选择窗口记录最终实际写回。
+
+预热通信量在 `client_calibration.json` 中报告。正式快照的张量和控制字段字节数在
+`events.jsonl` 的 `router_diagnostics.communication` 中报告，可分别与 LoRA 因子通信对比。
+`router_diagnostics.multitask_router_gate` 记录用到的快照版本、缩放系数和任务损失代理。
+这些通信是按协议统计的逻辑负载。客户端优化器状态继续留在客户端，本地训练不增加 VLM 前向。
+
+### 旧版几何校正
+
 `ours_router` 方法模板启用了 `server_calibration_enabled`。缺少该字段的旧冻结配置继续使用
 原聚合。启用时，服务器先按原来的 `alpha` 将上传的
 LoRA 因子增量写入当前模型，得到普通候选。每个有上传分量的模块分别进行以下操作：
@@ -72,7 +100,7 @@ LoRA 因子增量写入当前模型，得到普通候选。每个有上传分量
 2. 读取下载版本（不含）至到达时的服务器版本（含）之间的全部其他任务写回。每次写回
    在整个模块上归一化，内积包含不同 LoRA 分量之间的交叉项。有有效记录的任务等权，
    任务内记录均分权重。Router 的近期窗口只用于分量选择，不限制服务器校正的记录数。
-3. 任一有效历史方向出现负投影时，按 `server_calibration_mode` 校正。新模板的 `b_then_a`
+3. 任一有效历史方向出现负投影时，按 `server_calibration_mode` 校正。`b_then_a`
    先固定普通候选 A 求 B，再固定实际保留的 B 求 A。普通候选仍是两步共同的比较基准。
    缺少该字段的旧 profile 使用 `b_only`，沿用原 B 校正和验收规则。
 4. 最终仅提交一次，历史记录实际变化，包括服务器校正涉及的额外 A 行和 B 列。上传索引和通信量
@@ -80,13 +108,13 @@ LoRA 因子增量写入当前模型，得到普通候选。每个有上传分量
 
 `b_then_a` 还保护本次上传的全部有效分量。用同一个 `alpha` 在下载快照上分别计算各分量的
 功能变化，范数超过 `conflict_min_norm` 的分量都参与，按范数占比分配权重。总权重为
-`server_calibration_client_weight`，新模板设为 `1.0`。
+`server_calibration_client_weight`，默认 `1.0`。
 对等待历史和结束任务，惩罚最终写回的负投影。客户端分量只惩罚相对于普通候选的投影削弱。
 A 步使用实际保留的 B，因此继承 B 步对所有方向的影响，也包含 A、B 校正之间的乘积项。
 即使 B 步没有通过验收，A 步也可从普通候选尝试。按真实存储精度检查完整目标下降和总校正
 沿整模块参考方向的投影容差，A 步无法改善时保留已通过验收的 B 候选或普通候选。
 
-`server_calibration_finished_weight` 是已结束任务冲突项的权重，新模板设为 `1.0`。
+`server_calibration_finished_weight` 是旧几何校正的已结束任务冲突项权重。
 设为 `0` 或沿用缺少此字段的旧 profile 时，校正仅使用版本区间内的方向。
 服务器确认某任务的所有计划作业都已提交或收到终态后，从该任务最近三次成功写回中，
 每个模块按由新到旧的顺序冻结最多两个非零方向。两个方向的绝对余弦需要小于 `0.95`。
@@ -108,8 +136,8 @@ A 步使用实际保留的 B，因此继承 B 步对所有方向的影响，也�
 数据、训练预算和虚拟系统参数相同时，可以沿用旧 Plan，例如：
 
 ```bash
-python tools/generate_system_profiles.py --profile router_b_calibration --reuse_plans_from YOUR_OLD_PROFILE
-bash scripts/run_one.sh ours_router 2 router_b_calibration
+python tools/generate_system_profiles.py --profile router_multitask_gate --reuse_plans_from YOUR_OLD_PROFILE
+bash scripts/run_one.sh ours_router 2 router_multitask_gate
 ```
 
 旧冻结 profile 仍按各自配置运行。A/B/C 分量选择消融派生配置关闭服务器校正，继续比较分量选择。
@@ -249,7 +277,8 @@ Spearman、Top-k/Top-1重合率仍由已有预测计算并记录，不参与梯�
 ## 3．按完整功能性距离统一立即聚合
 
 上传：任务/客户端/版本、原始分量索引、相对下载快照的选中 A/B 增量、模块敏感度。
-不上传骨干、Router权重/optimizer或完整端点。协议中的 hc_* 是兼容字段名，不是门控。
+不上传骨干、Router 优化器或完整端点。多任务分量缩放模式单独附送 Router 推理快照。
+协议中的 hc_* 是兼容字段名，不是门控。
 
 模块敏感度沿用现有 Module-Gate：跳过首个 optimizer step，累计
 abs(0.5*(<grad_A,A>+<grad_B,B>)) 的均值，默认 C=0.25+0.75*S/mean(S)。

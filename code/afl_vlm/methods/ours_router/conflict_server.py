@@ -118,10 +118,31 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
     calibration = None
     next_history = None
     next_protection = None
+    next_snapshots = None
+    gate_report = None
     finished = None
     need_record = False
     track_task = method.finished_protection_enabled and key in method.planned
-    if accepted and method.calibration_enabled:
+    if method.multitask_gate_enabled:
+        from afl_vlm.methods.ours_router import router_snapshots
+        from afl_vlm.methods.ours_router.router_gate import calibrate_gate
+
+        snapshot = update.metadata.get("router_inference_snapshot")
+        next_snapshots = dict(method.router_snapshots)
+        previous = next_snapshots.get(update.client_id)
+        refresh = (router_snapshots.valid(snapshot, modules, method.params, update.client_id,
+                                          update.task, update.local_round)
+                   and (previous is None or previous["local_round"] < update.local_round))
+        if refresh:
+            next_snapshots[update.client_id] = snapshot
+        started = perf_counter()
+        gate_report = (calibrate_gate(context.global_state, candidate, applied_indices, modules,
+                                      next_snapshots, update.task, method.params) if accepted
+                       else {"status": "upload_rejected"})
+        gate_report.update(snapshot_refreshed=refresh, seconds=perf_counter() - started,
+                           snapshots={client: row["snapshot_id"]
+                                      for client, row in next_snapshots.items()})
+    if accepted and method.geometric_calibration_enabled:
         from afl_vlm.methods.ours_router.server_calibration import calibrate_candidate
 
         start = perf_counter()
@@ -137,7 +158,7 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
                            if method.params.get("server_calibration_mode") == "b_then_a" else None),
         )
         calibration["candidate_calibration_seconds"] = perf_counter() - start
-    if method.calibration_enabled:
+    if method.geometric_calibration_enabled:
         # Only jobs already in flight can need older writes. Future downloads
         # start from the current or newly committed version.
         resulting_version = context.version + int(accepted)
@@ -197,6 +218,8 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
         diagnostic["server_calibration"] = calibration
     if finished is not None:
         diagnostic["finished_task_protection"] = finished
+    if gate_report is not None:
+        diagnostic["multitask_router_gate"] = gate_report
     if unit_alpha:
         diagnostic["server_unit_alpha"] = True
         diagnostic["original_alpha"] = original_alpha
@@ -206,13 +229,15 @@ def arrive(method: Any, update: Any, context: Any) -> list[ServerMutation]:
 
     def commit() -> None:
         # Candidate state/model copy is already successful at this point. A
-        # rejected upload resolves transport only; it supplies no new evidence.
+        # A rejected LoRA upload can still deliver the separate Router snapshot.
         method.modules = modules
         method.conflict_window = pending
         if next_history is not None:
             method.calibration_history = next_history
         if next_protection is not None:
             method.calibration_protection = next_protection
+        if next_snapshots is not None:
+            method.router_snapshots = next_snapshots
         method.seen.add(update.update_id)
         method.downloads.pop(key)
         method.choices.pop(key)

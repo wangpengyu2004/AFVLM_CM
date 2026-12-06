@@ -19,11 +19,14 @@ method:
     server_step_size: 1.0
     # Ablation: use alpha=1 for accepted uploads instead of eta * rho.
     server_unit_alpha: false
-    # Sequential server calibration. Old profiles without mode use b_only.
+    # Server calibration. Old profiles without mode use b_only.
     server_calibration_enabled: true
-    server_calibration_mode: b_then_a
-    # Shared regularization for the two factor solves.
+    server_calibration_mode: multitask_router_gate
     server_calibration_lambda: 1.0
+    router_gate_tau: 0.05
+    router_gate_xi: 1.0
+    router_gate_peer_weight: 1.0
+    # Options for the older b_only / b_then_a modes.
     server_calibration_client_weight: 1.0
     # Independent, task-balanced protection after all of a task's jobs resolve.
     server_calibration_finished_weight: 1.0

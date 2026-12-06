@@ -78,6 +78,9 @@ class OursRouter(OursHC):
         "server_calibration_lambda",
         "server_calibration_finished_weight",
         "server_calibration_client_weight",
+        "router_gate_tau",
+        "router_gate_xi",
+        "router_gate_peer_weight",
         "local_frozen_background",
         "staleness_mode",
         "router_supervision",
@@ -93,6 +96,7 @@ class OursRouter(OursHC):
         self.selection_registry = None
         self.conflict_window = None
         self.calibration_history = {}
+        self.router_snapshots = {}
         self.calibration_protection = {"recent": {}, "frozen": {}}
         self.capabilities = replace(
             type(self).capabilities,
@@ -112,8 +116,18 @@ class OursRouter(OursHC):
         return self.params.get("server_calibration_enabled", False)
 
     @property
+    def multitask_gate_enabled(self) -> bool:
+        return (self.calibration_enabled
+                and self.params.get("server_calibration_mode") == "multitask_router_gate")
+
+    @property
+    def geometric_calibration_enabled(self) -> bool:
+        return self.calibration_enabled and not self.multitask_gate_enabled
+
+    @property
     def finished_protection_enabled(self) -> bool:
-        return self.calibration_enabled and self.value("server_calibration_finished_weight", 0.) > 0
+        return (self.geometric_calibration_enabled
+                and self.value("server_calibration_finished_weight", 0.) > 0)
 
     def validate_runtime(self) -> None:
         selection_mode = self.params.get("selection_ablation_mode")
@@ -126,8 +140,18 @@ class OursRouter(OursHC):
             raise ValueError("server_calibration_enabled must be boolean")
         if self.calibration_enabled and (not self.conflict_mode or selection_mode is not None):
             raise ValueError("Server calibration requires the formal conflict_router method")
-        if self.params.get("server_calibration_mode", "b_only") not in {"b_only", "b_then_a"}:
-            raise ValueError("server_calibration_mode must be b_only or b_then_a")
+        if self.params.get("server_calibration_mode", "b_only") not in {
+            "b_only", "b_then_a", "multitask_router_gate",
+        }:
+            raise ValueError("Unknown server_calibration_mode")
+        if self.multitask_gate_enabled:
+            tau = self.value("router_gate_tau", .05)
+            xi = self.value("router_gate_xi", 1.)
+            mu = self.value("router_gate_peer_weight", 1.)
+            if not 0 < tau < 1 or not math.isfinite(xi) or xi <= 0:
+                raise ValueError("Router gate requires 0 < tau < 1 and finite xi > 0")
+            if not math.isfinite(mu) or mu < 0:
+                raise ValueError("Router gate requires a finite nonnegative peer weight")
         regularization = self.value("server_calibration_lambda", 1.0)
         if not math.isfinite(regularization) or regularization <= 0:
             raise ValueError("server_calibration_lambda must be finite and positive")
@@ -277,7 +301,26 @@ class OursRouter(OursHC):
     ) -> dict:
         if train_config.optimizer != "adamw":
             raise ValueError("ours_router capacity probing and formal training require AdamW")
-        return self.controller.calibrate(dict(clients), initial_state, train_config, output)
+        report = self.controller.calibrate(dict(clients), initial_state, train_config, output)
+        if self.multitask_gate_enabled:
+            from afl_vlm.methods.ours_router import router_snapshots
+
+            snapshots = {
+                client_id: router_snapshots.capture(
+                    self.controller.private[client_id], self.modules, client_id, client.task, -1,
+                )
+                for client_id, client in clients.items()
+            }
+            if not all(router_snapshots.valid(snapshot, self.modules, self.params, client_id,
+                                              clients[client_id].task, -1)
+                       for client_id, snapshot in snapshots.items()):
+                raise ValueError("Invalid warm-up Router inference snapshot")
+            self.router_snapshots = snapshots
+            report["warmup_router_snapshot_communication"] = {
+                client_id: router_snapshots.communication(snapshot)
+                for client_id, snapshot in snapshots.items()
+            }
+        return report
 
     def configure_schedule(self, events: list) -> None:
         if self.conflict_mode and self.planned and self.planned != {
@@ -422,7 +465,15 @@ class OursRouter(OursHC):
         return {}
 
     def export_local_metadata(self, model: Any, context: Any) -> dict:
-        return self.controller.finish()
+        metadata = self.controller.finish()
+        if self.multitask_gate_enabled:
+            from afl_vlm.methods.ours_router.router_snapshots import capture
+
+            metadata["router_inference_snapshot"] = capture(
+                self.controller.client_router, self.controller.full_metadata,
+                context.client_id, context.task, context.local_round,
+            )
+        return metadata
 
     def pack_local_update(self, update: Any, context: Any) -> Any:
         return pack_indexed(update)
@@ -612,15 +663,17 @@ class OursRouter(OursHC):
         if self.conflict_mode:
             state["router_protocol"]["schema_version"] = 4
             state["router_protocol"]["conflict_window"] = self.conflict_window.state_dict()
-        if self.calibration_enabled:
+        if self.geometric_calibration_enabled:
             state["router_protocol"]["calibration_history"] = copy.deepcopy(
                 self.calibration_history
             )
+        if self.multitask_gate_enabled:
+            state["router_protocol"]["router_snapshots"] = copy.deepcopy(self.router_snapshots)
         if self.finished_protection_enabled:
             state["router_protocol"]["calibration_protection"] = copy.deepcopy(
                 self.calibration_protection
             )
-        # Router parameters/optimizers live in client_private, never global checkpoints.
+        # Client Router optimizer state remains in client_private.
         return state
 
     def load_state_dict(self, state: Mapping) -> None:
@@ -636,8 +689,10 @@ class OursRouter(OursHC):
             protocol.get("schema_version") != 4 or "conflict_window" not in protocol
         ):
             raise ValueError("Conflict state is missing its exact functional window")
-        if self.calibration_enabled and "calibration_history" not in protocol:
+        if self.geometric_calibration_enabled and "calibration_history" not in protocol:
             raise ValueError("Checkpoint predates complete calibration history; start a new run")
+        if self.multitask_gate_enabled and "router_snapshots" not in protocol:
+            raise ValueError("Checkpoint is missing server Router inference snapshots")
         if self.finished_protection_enabled and "calibration_protection" not in protocol:
             raise ValueError("Checkpoint predates finished-task protection; start a new run")
         if (self.scoped_mode and not source_scoped) or (
@@ -651,7 +706,7 @@ class OursRouter(OursHC):
         super().load_state_dict(state)
         for name, value in protocol.items():
             if name in {"schema_version", "selection_registry", "conflict_window",
-                        "calibration_history", "calibration_protection"}:
+                        "calibration_history", "calibration_protection", "router_snapshots"}:
                 continue
             setattr(self, name, copy.deepcopy(value))
         self.capabilities = replace(
@@ -670,7 +725,21 @@ class OursRouter(OursHC):
             self.conflict_window.load_state_dict(protocol["conflict_window"])
             if self.conflict_window.clock != self.accepted_count:
                 raise ValueError("Conflict window and accepted update clocks differ")
-            if self.calibration_enabled:
+            if self.multitask_gate_enabled:
+                from afl_vlm.methods.ours_router import router_snapshots
+                from afl_vlm.models.base import nested_to_device
+
+                snapshots = copy.deepcopy(nested_to_device(protocol["router_snapshots"], "cpu"))
+                if not isinstance(snapshots, dict) or not all(
+                    client in self.client_tasks and isinstance(snap, dict)
+                    and router_snapshots.valid(
+                        snap, self.modules, self.params, client, self.client_tasks[client],
+                        snap.get("local_round"),
+                    ) for client, snap in snapshots.items()
+                ):
+                    raise ValueError("Invalid Router inference snapshots in checkpoint")
+                self.router_snapshots = snapshots
+            if self.geometric_calibration_enabled:
                 from afl_vlm.models.base import nested_to_device
 
                 history = protocol["calibration_history"]
